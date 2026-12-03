@@ -184,3 +184,43 @@ impl fmt::Debug for Location {
             .finish()
     }
 }
+
+/// Whether `phone` is E.164: `+`, then 1 to 15 ASCII digits of which the first is not 0.
+pub(crate) fn is_e164(phone: &str) -> bool {
+    phone.strip_prefix('+').is_some_and(|digits| {
+        (1..=15).contains(&digits.len()) && !digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_e164;
+
+    #[test]
+    fn e164_numbers_pass() {
+        for phone in ["+1", "+16505550100", "+442079460958", "+123456789012345"] {
+            assert!(is_e164(phone), "{phone}");
+        }
+    }
+
+    #[test]
+    fn other_numbers_fail() {
+        for phone in [
+            "",
+            "+",
+            "+0123",
+            "+1234567890123456",
+            "16505550100",
+            "+1 650 555 0100",
+            " +16505550100",
+            "+16505550100 ",
+            "+1-650-555-0100",
+            "+1650555010a",
+            "＋16505550100",
+            "+١٦٥٠",
+            "++16505550100",
+        ] {
+            assert!(!is_e164(phone), "{phone}");
+        }
+    }
+}

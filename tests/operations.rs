@@ -1,15 +1,21 @@
-//! Operations: setters, conversions, `kind` and `reference`, serde round trips and redacted `Debug`.
+//! Operations: setters, conversions, `kind` and `reference`, serde round trips, redacted `Debug`,
+//! and the request body of each operation.
+mod common;
 
 use std::collections::BTreeSet;
 
+use laravel::http::client;
+use laravel::testing::prelude::Application;
 use laravel::time::civil::{Date, date};
 use laravel_klaviyo::{
-    EmailConsent, Event, ListMembers, Location, Member, Operation, OperationKind, Profile, Queued, SmsConsent,
+    EmailConsent, Event, Klaviyo, ListMembers, Location, Member, Operation, OperationKind, Profile, Queued, SmsConsent,
     Subscription, Unsubscription,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use common::create;
 
 const EMAIL: &str = "Sentinel@Example.com";
 const PHONE: &str = "+16505550100";
@@ -522,4 +528,383 @@ fn debug_prints_names_times_backfill_and_consent_values() {
          last_name: None, organization: None, locale: None, title: None, image: None, location: None, \
          properties: 0, reference: None })"
     );
+}
+
+/// The URL path after `/api` and the body of each request `send_now` made for `operation`.
+async fn requests(app: &Application, operation: impl Into<Operation>) -> Vec<(String, Value)> {
+    let http = client::fake()
+        .with(
+            "a.klaviyo.com/api/profile-import",
+            json!({ "data": { "type": "profile", "id": "01RETURNED" } }),
+        )
+        .with("a.klaviyo.com/*", 202)
+        .prevent_stray_requests();
+    app.resolve::<Klaviyo>().await.send_now(operation).await.unwrap();
+    http.sent()
+        .iter()
+        .map(|request| {
+            let path = request
+                .url()
+                .strip_prefix("https://a.klaviyo.com/api/")
+                .unwrap()
+                .to_owned();
+            (path, request.json::<Value>().unwrap())
+        })
+        .collect()
+}
+
+/// The body of the one request `send_now` made for `operation`.
+async fn body(app: &Application, operation: impl Into<Operation>) -> Value {
+    let mut sent = requests(app, operation).await;
+    assert_eq!(sent.len(), 1);
+    sent.remove(0).1
+}
+
+/// Asserts that no value in `value` is `null`.
+fn assert_no_null(value: &Value) {
+    match value {
+        Value::Null => panic!("a null was sent"),
+        Value::Array(items) => items.iter().for_each(assert_no_null),
+        Value::Object(map) => map.values().for_each(assert_no_null),
+        _ => {}
+    }
+}
+
+fn rfc3339(seconds: i64) -> String {
+    laravel::time::Timestamp::from_second(seconds).unwrap().to_string()
+}
+
+#[laravel::test(app = create)]
+async fn the_profile_import_body(app: Application) {
+    let sent = body(&app, full_profile().reference("Sentinelreference")).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "profile", "id": "Sentinelid", "attributes": {
+            "email": EMAIL, "phone_number": PHONE, "external_id": "Sentinelexternal",
+            "first_name": "Sentinelname", "last_name": "Sentinellast", "organization": "Sentinelorganization",
+            "locale": "Sentinellocale", "title": "Sentineltitle", "image": "https://sentinel.example.test/image.png",
+            "location": { "address1": "Sentineladdress1", "address2": "Sentineladdress2", "city": "Sentinelcity",
+                "region": "Sentinelregion", "zip": "Sentinelzip", "country": "Sentinelcountry",
+                "timezone": "Sentinel/Timezone", "ip": "Sentinelip", "latitude": LATITUDE, "longitude": LONGITUDE },
+            "properties": { "note": "Sentinelnote" } } } })
+    );
+    assert!(!sent.to_string().contains("Sentinelreference"));
+
+    // Only the ID: nothing else, and no null.
+    let sent = body(&app, Profile::new().id("01ID")).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "profile", "id": "01ID", "attributes": {} } })
+    );
+
+    // A location with one field set, and an empty one.
+    let mut city = Location::default();
+    city.city = Some("Paris".into());
+    let sent = body(&app, Profile::new().email(EMAIL).location(city)).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "profile", "attributes": { "email": EMAIL, "location": { "city": "Paris" } } } })
+    );
+    let sent = body(&app, Profile::new().email(EMAIL).location(Location::default())).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "profile", "attributes": { "email": EMAIL } } })
+    );
+}
+
+#[laravel::test(app = create)]
+async fn the_event_body(app: Application) {
+    app.freeze_time();
+    let now = laravel::now().timestamp().as_second();
+    let sent = body(&app, full_event()).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "event", "attributes": {
+            "properties": { "note": "Sentinelnote" }, "unique_id": "Sentinelunique", "time": rfc3339(TIME),
+            "value": 49.9, "value_currency": "Sentinelcurrency", "backfill": true,
+            "metric": { "data": { "type": "metric", "attributes": { "name": "Sentinelmetric" } } },
+            "profile": { "data": { "type": "profile", "id": "Sentinelid", "attributes": {
+                "email": EMAIL, "phone_number": PHONE, "external_id": "Sentinelexternal",
+                "first_name": "Sentinelname", "last_name": "Sentinellast", "organization": "Sentinelorganization",
+                "locale": "Sentinellocale", "title": "Sentineltitle", "image": "https://sentinel.example.test/image.png",
+                "location": { "address1": "Sentineladdress1", "address2": "Sentineladdress2", "city": "Sentinelcity",
+                    "region": "Sentinelregion", "zip": "Sentinelzip", "country": "Sentinelcountry",
+                    "timezone": "Sentinel/Timezone", "ip": "Sentinelip", "latitude": LATITUDE, "longitude": LONGITUDE },
+                "properties": { "note": "Sentinelnote" } } } } } } })
+    );
+    assert!(!sent.to_string().contains("Sentinelreference"));
+
+    // No optional field: `properties` is still sent, `backfill` is not, and the time is the send's.
+    let event = Event::new("Placed Order", Profile::new().email(EMAIL)).unique_id("order-17");
+    let sent = body(&app, event).await;
+    assert_eq!(
+        sent,
+        json!({ "data": { "type": "event", "attributes": {
+            "properties": {}, "unique_id": "order-17", "time": rfc3339(now),
+            "metric": { "data": { "type": "metric", "attributes": { "name": "Placed Order" } } },
+            "profile": { "data": { "type": "profile", "attributes": { "email": EMAIL } } } } } })
+    );
+    let time = sent["data"]["attributes"]["time"].as_str().unwrap();
+    assert!(time.len() == 20 && time.ends_with('Z'), "{time}");
+}
+
+#[laravel::test(app = create)]
+async fn the_list_member_requests(app: Application) {
+    let list = |profile_id: &str| {
+        (
+            "lists/Y6nRLr/relationships/profiles".to_owned(),
+            json!({ "data": [{ "type": "profile", "id": profile_id }] }),
+        )
+    };
+    let import = |attributes: Value| {
+        (
+            "profile-import".to_owned(),
+            json!({ "data": { "type": "profile", "attributes": attributes } }),
+        )
+    };
+    let cases = [
+        (Member::Email(EMAIL.into()), json!({ "email": EMAIL })),
+        (Member::PhoneNumber(PHONE.into()), json!({ "phone_number": PHONE })),
+        (
+            Member::ExternalId("user-42".into()),
+            json!({ "external_id": "user-42" }),
+        ),
+    ];
+    for (member, attributes) in cases {
+        let sent = requests(&app, ListMembers::new("Y6nRLr", member).reference("Sentinelreference")).await;
+        assert_eq!(sent, [import(attributes), list("01RETURNED")]);
+    }
+    let sent = requests(
+        &app,
+        ListMembers::new("Y6nRLr", Member::ProfileId("01KNOWN".into())).reference("Sentinelreference"),
+    )
+    .await;
+    assert_eq!(sent, [list("01KNOWN")]);
+    assert!(!format!("{sent:?}").contains("Sentinelreference"));
+}
+
+/// The body of a subscribe request with these attributes of the job, and the profile's.
+fn subscribe(job: Value, profile: Value) -> Value {
+    let mut attributes = job;
+    attributes["profiles"] = json!({ "data": [profile] });
+    json!({ "data": { "type": "profile-subscription-bulk-create-job", "attributes": attributes } })
+}
+
+#[laravel::test(app = create)]
+async fn the_subscription_bodies(app: Application) {
+    let subscribed = json!({ "consent": "SUBSCRIBED" });
+    let email = || {
+        json!({ "type": "profile", "attributes": {
+        "email": EMAIL, "subscriptions": { "email": { "marketing": { "consent": "SUBSCRIBED" } } } } })
+    };
+
+    let sent = body(&app, Subscription::new().email(EMAIL, EmailConsent::Marketing)).await;
+    assert_eq!(sent, subscribe(json!({}), email()));
+
+    for (consent, kinds) in [
+        (SmsConsent::Marketing, json!({ "marketing": subscribed })),
+        (SmsConsent::Transactional, json!({ "transactional": subscribed })),
+        (
+            SmsConsent::MarketingAndTransactional,
+            json!({ "marketing": subscribed, "transactional": subscribed }),
+        ),
+    ] {
+        let sent = body(&app, Subscription::new().sms(PHONE, consent)).await;
+        assert_eq!(
+            sent,
+            subscribe(
+                json!({}),
+                json!({ "type": "profile", "attributes": { "phone_number": PHONE, "subscriptions": { "sms": kinds } } })
+            )
+        );
+    }
+
+    // Email and SMS consents in one request.
+    let sent = body(
+        &app,
+        Subscription::new()
+            .email(EMAIL, EmailConsent::Marketing)
+            .sms(PHONE, SmsConsent::Marketing),
+    )
+    .await;
+    assert_eq!(
+        sent,
+        subscribe(
+            json!({}),
+            json!({ "type": "profile", "attributes": { "email": EMAIL, "phone_number": PHONE, "subscriptions": {
+                "email": { "marketing": subscribed }, "sms": { "marketing": subscribed } } } })
+        )
+    );
+
+    // The email address names the profile and is no email consent.
+    let sent = body(
+        &app,
+        Subscription::new()
+            .email_address(EMAIL)
+            .sms(PHONE, SmsConsent::Transactional),
+    )
+    .await;
+    assert_eq!(
+        sent,
+        subscribe(
+            json!({}),
+            json!({ "type": "profile", "attributes": { "email": EMAIL, "phone_number": PHONE,
+                "subscriptions": { "sms": { "transactional": subscribed } } } })
+        )
+    );
+
+    // A list, a profile ID, a source and a date of birth.
+    let sent = body(
+        &app,
+        Subscription::new()
+            .profile_id("01ID")
+            .email(EMAIL, EmailConsent::Marketing)
+            .list("Y6nRLr")
+            .custom_source("Checkout form")
+            .date_of_birth(date_of_birth()),
+    )
+    .await;
+    let mut profile = email();
+    profile["id"] = json!("01ID");
+    profile["attributes"]["age_gated_date_of_birth"] = json!("1990-02-16");
+    let mut expected = subscribe(json!({ "custom_source": "Checkout form" }), profile);
+    expected["data"]["relationships"] = json!({ "list": { "data": { "type": "list", "id": "Y6nRLr" } } });
+    assert_eq!(sent, expected);
+
+    // Without `historical`: no `historical_import` and no `consented_at` anywhere.
+    let text = sent.to_string();
+    assert!(
+        !text.contains("historical_import") && !text.contains("consented_at"),
+        "{text}"
+    );
+    assert_no_null(&sent);
+}
+
+#[laravel::test(app = create)]
+async fn a_historical_import_has_the_same_time_on_every_channel(app: Application) {
+    app.freeze_time();
+    let at = laravel::now().timestamp().as_second() - 86_400;
+    let consent = json!({ "consent": "SUBSCRIBED", "consented_at": rfc3339(at) });
+    let cases = [
+        (
+            Subscription::new().email(EMAIL, EmailConsent::Marketing),
+            json!({ "email": EMAIL }),
+            json!({ "email": { "marketing": consent } }),
+        ),
+        (
+            Subscription::new()
+                .email(EMAIL, EmailConsent::Marketing)
+                .sms(PHONE, SmsConsent::Marketing),
+            json!({ "email": EMAIL, "phone_number": PHONE }),
+            json!({ "email": { "marketing": consent }, "sms": { "marketing": consent } }),
+        ),
+        (
+            Subscription::new()
+                .email(EMAIL, EmailConsent::Marketing)
+                .sms(PHONE, SmsConsent::MarketingAndTransactional),
+            json!({ "email": EMAIL, "phone_number": PHONE }),
+            json!({ "email": { "marketing": consent },
+                "sms": { "marketing": consent, "transactional": consent } }),
+        ),
+    ];
+    for (subscription, identifiers, subscriptions) in cases {
+        let sent = body(&app, subscription.historical(at)).await;
+        let mut attributes = identifiers;
+        attributes["subscriptions"] = subscriptions;
+        assert_eq!(
+            sent,
+            subscribe(
+                json!({ "historical_import": true }),
+                json!({ "type": "profile", "attributes": attributes })
+            )
+        );
+    }
+}
+
+#[laravel::test(app = create)]
+async fn the_unsubscription_bodies(app: Application) {
+    let unsubscribed = json!({ "consent": "UNSUBSCRIBED" });
+    let unsubscribe = |attributes: Value| {
+        json!({ "data": { "type": "profile-subscription-bulk-delete-job", "attributes": { "profiles": { "data": [
+            { "type": "profile", "attributes": attributes }] } } } })
+    };
+    let cases = [
+        (
+            Unsubscription::new().email(EMAIL, EmailConsent::Marketing),
+            json!({ "email": EMAIL, "subscriptions": { "email": { "marketing": unsubscribed } } }),
+        ),
+        (
+            Unsubscription::new().sms(PHONE, SmsConsent::Marketing),
+            json!({ "phone_number": PHONE, "subscriptions": { "sms": { "marketing": unsubscribed } } }),
+        ),
+        (
+            Unsubscription::new().sms(PHONE, SmsConsent::Transactional),
+            json!({ "phone_number": PHONE, "subscriptions": { "sms": { "transactional": unsubscribed } } }),
+        ),
+        (
+            Unsubscription::new().sms(PHONE, SmsConsent::MarketingAndTransactional),
+            json!({ "phone_number": PHONE,
+                "subscriptions": { "sms": { "marketing": unsubscribed, "transactional": unsubscribed } } }),
+        ),
+        (
+            full_unsubscription(),
+            json!({ "email": EMAIL, "phone_number": PHONE, "subscriptions": {
+                "email": { "marketing": unsubscribed }, "sms": { "transactional": unsubscribed } } }),
+        ),
+    ];
+    for (unsubscription, attributes) in cases {
+        let sent = body(&app, unsubscription).await;
+        assert_eq!(sent, unsubscribe(attributes));
+        assert!(sent["data"].get("relationships").is_none());
+    }
+}
+
+#[laravel::test(app = create)]
+async fn no_body_holds_a_null_or_a_reference(app: Application) {
+    app.freeze_time();
+    let now = laravel::now().timestamp().as_second();
+    let mut operations = vec![
+        Operation::from(Profile::new().email(EMAIL).reference("Sentinelreference")),
+        Event::new("Placed Order", Profile::new().email(EMAIL))
+            .reference("Sentinelreference")
+            .into(),
+        Subscription::new().email(EMAIL, EmailConsent::Marketing).into(),
+        Unsubscription::new().sms(PHONE, SmsConsent::Marketing).into(),
+        full_subscription().historical(now - 60).into(),
+    ];
+    operations.extend(
+        every_member()
+            .into_iter()
+            .map(|member| Operation::from(members(member))),
+    );
+    for operation in operations {
+        for (_, sent) in requests(&app, operation).await {
+            assert_no_null(&sent);
+            assert!(!sent.to_string().contains("Sentinelreference"), "{sent}");
+        }
+    }
+}
+
+#[laravel::test(app = create)]
+async fn the_event_time_is_set_at_the_send_and_kept_when_set(app: Application) {
+    app.freeze_time();
+    let now = laravel::now().timestamp().as_second();
+    let klaviyo = app.swap(Klaviyo::fake());
+    klaviyo
+        .send(Event::new("Placed Order", Profile::new().email(EMAIL)))
+        .await
+        .unwrap();
+    klaviyo
+        .send_now(Event::new("Placed Order", Profile::new().email(EMAIL)).time(TIME))
+        .await
+        .unwrap();
+    let times: Vec<Option<i64>> = klaviyo
+        .sent()
+        .iter()
+        .map(|operation| match operation {
+            Operation::Event(event) => event.time,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(times, [Some(now), Some(TIME)]);
 }

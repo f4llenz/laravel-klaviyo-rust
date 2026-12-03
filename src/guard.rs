@@ -1,0 +1,343 @@
+//! The keyed hash, the send time, and the import stamps.
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::prelude::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::Sha256;
+
+use crate::config::KlaviyoConfig;
+
+/// How long an import stamp is kept, in milliseconds: 25 hours, one more than the jobs' window.
+const STAMP_LIFETIME_MS: i64 = 25 * 3_600_000;
+
+/// The framework's error text for a cache store that has no locks.
+const NO_LOCKS: &str = "this cache store doesn't support locks";
+
+/// When `send` or `send_now` took an import, in Unix milliseconds, and the ID it gave the import.
+pub(crate) type Stamp = (i64, String);
+
+/// HMAC-SHA256 of `input` as 64 hex characters, under the application key, or under the private
+/// API key when the application has none. It names a person in a cache key without their address.
+pub(crate) fn keyed(input: &str) -> String {
+    let config = laravel::config();
+    let key = config
+        .app
+        .key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .or(config.section::<KlaviyoConfig>().private_api_key.as_deref())
+        .unwrap_or_default();
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(input.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The time `send` and `send_now` give an import, in Unix milliseconds: `laravel::now()`, but never
+/// a value this process gave before. So two calls of one process have two times, in the order of
+/// the calls, also when the clock stands still or steps back.
+pub(crate) fn send_time() -> i64 {
+    static LAST: AtomicI64 = AtomicI64::new(i64::MIN);
+    let now = laravel::now().timestamp().as_millisecond();
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+/// Writes `value` under `key` unless `later` says the stored value is as late or later.
+async fn write_later<T>(key: &str, value: &T, seconds: i64, later: fn(&T, &T) -> bool) -> laravel::Result<()>
+where
+    T: Serialize + DeserializeOwned + Sync,
+{
+    if laravel::cache::get::<T>(key)
+        .await?
+        .is_none_or(|stored| later(value, &stored))
+    {
+        laravel::cache::put(key, value, seconds.seconds()).await?;
+    }
+    Ok(())
+}
+
+/// Keeps the later of the stored value and `value` under `key`, for `lifetime_ms` rounded up to a
+/// second. `later(new, stored)` says whether `new` replaces `stored`. A cache lock makes the read
+/// and the write one step; only a store that has no locks gets them without one. When the lock is
+/// not had within a second, or the cache fails, nothing is written and the result is `false`: a
+/// write without the lock could replace a later value with an earlier one.
+async fn keep_later<T>(key: &str, value: &T, lifetime_ms: i64, later: fn(&T, &T) -> bool) -> bool
+where
+    T: Serialize + DeserializeOwned + Sync,
+{
+    let seconds = lifetime_ms.max(1).saturating_add(999) / 1000;
+    let locked = match laravel::cache::lock(&format!("{key}:lock"), 5.seconds()) {
+        Ok(lock) => {
+            lock.block(1.seconds())
+                .get(|| write_later(key, value, seconds, later))
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let kept = match locked {
+        Ok(()) => true,
+        Err(error) if error.to_string() == NO_LOCKS => write_later(key, value, seconds, later).await.is_ok(),
+        Err(_) => false,
+    };
+    if !kept {
+        tracing::warn!("klaviyo: a cache entry was not written");
+    }
+    kept
+}
+
+/// The cache key of an import stamp.
+fn stamp_key(guard: &str) -> String {
+    format!("klaviyo:latest:{}", keyed(guard))
+}
+
+/// Notes that Klaviyo accepted an import, under every guard of the profile, so an older import of
+/// the same profile is not sent after it. A stored stamp with the same time or a later one stays:
+/// of two stamps with one time, the first accepted wins.
+pub(crate) async fn write_stamp(guards: &[String], stamp: &Stamp) {
+    for guard in guards {
+        keep_later(&stamp_key(guard), stamp, STAMP_LIFETIME_MS, |new, stored| {
+            stored.0 < new.0
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use laravel::testing::prelude::*;
+
+    use super::*;
+
+    fn with(envs: &[(&'static str, &'static str)]) -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(crate::KlaviyoServiceProvider);
+            })
+            .with_envs([("KLAVIYO_PRIVATE_API_KEY", "pk_sentinel-key")])
+            .with_envs(envs.iter().copied())
+            .create()
+    }
+
+    fn create() -> Application {
+        with(&[])
+    }
+
+    fn other_app_key() -> Application {
+        with(&[("APP_KEY", "base64:c2VudGluZWwta2V5LWZvci10aGUtdGVzdHMtMDAwMDA=")])
+    }
+
+    fn without_app_key() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(crate::KlaviyoServiceProvider);
+            })
+            .with_envs([("KLAVIYO_PRIVATE_API_KEY", "pk_sentinel-key")])
+            .with_config(|config, _| config.app.key = None)
+            .create()
+    }
+
+    /// HMAC-SHA256 of `input` under `key`, as hex.
+    fn hmac(key: &str, input: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(input.as_bytes());
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    async fn stored(guard: &str) -> Option<Stamp> {
+        laravel::cache::get::<Stamp>(&stamp_key(guard)).await.unwrap()
+    }
+
+    fn stamp(at: i64, id: &str) -> Stamp {
+        (at, id.to_owned())
+    }
+
+    #[laravel::test(app = create)]
+    async fn the_keyed_hash_is_the_hmac_under_the_application_key(app: Application) {
+        let keyed = keyed("profile|email:sentinel@example.com");
+        assert_eq!(keyed.len(), 64);
+        assert!(
+            keyed
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+        assert_eq!(keyed, super::keyed("profile|email:sentinel@example.com"));
+        assert_ne!(keyed, super::keyed("profile|email:other@example.com"));
+        let app_key = app.config().app.key.clone().unwrap();
+        assert_eq!(keyed, hmac(&app_key, "profile|email:sentinel@example.com"));
+        assert!(!keyed.contains("sentinel"));
+    }
+
+    #[laravel::test(app = other_app_key)]
+    async fn another_application_key_gives_another_hash(app: Application) {
+        let _ = app;
+        let keyed = keyed("profile|email:sentinel@example.com");
+        assert_eq!(
+            keyed,
+            hmac(
+                "base64:c2VudGluZWwta2V5LWZvci10aGUtdGVzdHMtMDAwMDA=",
+                "profile|email:sentinel@example.com"
+            )
+        );
+        assert_ne!(keyed, hmac("pk_sentinel-key", "profile|email:sentinel@example.com"));
+    }
+
+    #[laravel::test(app = without_app_key)]
+    async fn without_an_application_key_the_private_key_is_used(app: Application) {
+        assert_eq!(app.config().app.key, None);
+        assert_eq!(
+            keyed("profile|email:sentinel@example.com"),
+            hmac("pk_sentinel-key", "profile|email:sentinel@example.com")
+        );
+    }
+
+    #[laravel::test(app = create)]
+    async fn the_send_time_never_repeats_and_follows_the_clock(app: Application) {
+        app.freeze_time();
+        let now = laravel::now().timestamp().as_millisecond();
+        let first = send_time();
+        let second = send_time();
+        assert!(second > first, "{first} {second}");
+        // Another test of this process may have given a later value; the clock is the floor.
+        assert!(first >= now);
+        app.travel(1.hours());
+        let later = send_time();
+        assert!(later >= now + 3_600_000 && later > second, "{later}");
+    }
+
+    #[laravel::test(app = create)]
+    async fn the_stamp_keeps_the_later_time_and_the_first_of_one_time(app: Application) {
+        let _ = app;
+        let guards = ["profile|email:a@example.test".to_owned(), "profile|id:01ID".to_owned()];
+        write_stamp(&guards, &stamp(60, "a")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(60, "a")));
+        assert_eq!(stored(&guards[1]).await, Some(stamp(60, "a")));
+        write_stamp(&guards, &stamp(2, "b")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(60, "a")));
+        write_stamp(&guards, &stamp(60, "c")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(60, "a")));
+        write_stamp(&guards[..1], &stamp(90, "d")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(90, "d")));
+        assert_eq!(stored(&guards[1]).await, Some(stamp(60, "a")));
+        // The key holds no part of the address.
+        assert!(!stamp_key(&guards[0]).contains("example"));
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_held_lock_skips_the_write_and_never_writes_without_it(app: Application) {
+        let _ = app;
+        let guard = "profile|email:held@example.test".to_owned();
+        let contender = laravel::cache::lock(&format!("{}:lock", stamp_key(&guard)), 5.seconds()).unwrap();
+        assert!(contender.acquire().await.unwrap());
+        // This write waits a second for the lock, then writes nothing.
+        assert!(
+            !keep_later(&stamp_key(&guard), &stamp(90, "a"), 60_000, |new, stored| stored.0
+                < new.0)
+            .await
+        );
+        assert_eq!(stored(&guard).await, None);
+        // The contender writes and lets go; nothing replaced its value.
+        write_later(&stamp_key(&guard), &stamp(120, "b"), 60, |new, stored| stored.0 < new.0)
+            .await
+            .unwrap();
+        assert!(contender.release().await.unwrap());
+        assert_eq!(stored(&guard).await, Some(stamp(120, "b")));
+    }
+
+    #[laravel::test(app = create)]
+    async fn send_now_writes_no_stamp_while_its_lock_is_held(app: Application) {
+        use laravel::http::client;
+
+        use crate::{Klaviyo, Profile};
+
+        let _http = client::fake()
+            .with(
+                "a.klaviyo.com/api/profile-import",
+                json!({ "data": { "type": "profile", "id": "01HELD" } }),
+            )
+            .prevent_stray_requests();
+        let guard = "profile|email:lock@example.test".to_owned();
+        let contender = laravel::cache::lock(&format!("{}:lock", stamp_key(&guard)), 5.seconds()).unwrap();
+        assert!(contender.acquire().await.unwrap());
+        let klaviyo = app.resolve::<Klaviyo>().await;
+        // The import is accepted; only its stamp under the email is skipped.
+        let receipt = klaviyo
+            .send_now(Profile::new().email("lock@example.test"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.profile_id.as_deref(), Some("01HELD"));
+        assert!(contender.release().await.unwrap());
+        assert_eq!(stored(&guard).await, None);
+        assert!(stored("profile|id:01HELD").await.is_some());
+    }
+
+    /// A cache store with only the six required methods, so it has no locks.
+    #[derive(Default)]
+    struct NoLocks(Mutex<HashMap<String, String>>);
+
+    impl laravel::cache::Store for NoLocks {
+        async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        async fn put(&self, key: &str, value: String, _: Duration) -> laravel::Result<()> {
+            self.0.lock().unwrap().insert(key.to_owned(), value);
+            Ok(())
+        }
+        async fn add(&self, key: &str, value: String, _: Duration) -> laravel::Result<bool> {
+            let mut values = self.0.lock().unwrap();
+            let absent = !values.contains_key(key);
+            if absent {
+                values.insert(key.to_owned(), value);
+            }
+            Ok(absent)
+        }
+        async fn increment(&self, _: &str, _: i64) -> laravel::Result<Option<i64>> {
+            Ok(None)
+        }
+        async fn forget(&self, key: &str) -> laravel::Result<bool> {
+            Ok(self.0.lock().unwrap().remove(key).is_some())
+        }
+        async fn flush(&self) -> laravel::Result<()> {
+            self.0.lock().unwrap().clear();
+            Ok(())
+        }
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_store_without_locks_still_keeps_the_later_value(app: Application) {
+        let _ = app;
+        let manager = laravel::cache::manager();
+        manager.add_store(manager.default_store_name().to_owned(), NoLocks::default());
+        // The framework's text for this store, which the package compares with.
+        let lock = laravel::cache::lock("x", 5.seconds()).unwrap();
+        assert_eq!(lock.acquire().await.unwrap_err().to_string(), NO_LOCKS);
+        let guards = ["profile|email:a@example.test".to_owned()];
+        write_stamp(&guards, &stamp(60, "a")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(60, "a")));
+        write_stamp(&guards, &stamp(2, "b")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(60, "a")));
+        write_stamp(&guards, &stamp(90, "c")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(90, "c")));
+    }
+}
