@@ -4,32 +4,33 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  ci:
+    uses: f4llenz/.github/.github/workflows/rust-package.yml@main
+
+  extra:
+    name: package checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo check --lib
-      - run: cargo test
-      - run: cargo doc --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
       - name: No todo!() is left in src
         run: |
           if grep -rn 'todo!' src; then
             echo "a todo!() is left in src" >&2
             exit 1
           fi
-      - name: Check the minimum Rust version (1.99)
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          cargo +1.99 check --all-targets
+
+  test:
+    # The required check. It passes only when every job above passed.
+    if: always()
+    needs: [ci, extra]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<<"$NEEDS"
