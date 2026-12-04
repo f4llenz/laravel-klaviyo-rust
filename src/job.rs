@@ -231,7 +231,7 @@ fn failure_text(job: &str, error: &laravel::Error) -> String {
     "the job failed with an error that is not the package's own".to_owned()
 }
 
-/// The body of both `failed` hooks: one log line and one `DeliveryFailed`.
+/// The body of the `failed` hook: one log line and one `DeliveryFailed`.
 async fn report_failure(operation: &Operation, job: &str, error: &laravel::Error) {
     let text = failure_text(job, error);
     tracing::warn!(operation = ?operation.kind(), error = %text, "klaviyo: an operation failed for good");

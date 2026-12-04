@@ -34,8 +34,9 @@ async fn a_200_with_an_account_id_prints_it_and_the_write_scopes(app: Applicatio
     ran.assert_exit_code(0)
         .assert_output_contains("Klaviyo accepted the key. Account: AbC123")
         .assert_output_contains(
-            "This check reads the account only. To send, the key also needs the scopes profiles:write, \
-             events:write, lists:write and subscriptions:write.",
+            "This check reads the account only. To send, the key also needs: profiles:write for profiles; \
+             events:write for events; lists:write and profiles:write for list members; lists:write, \
+             profiles:write and subscriptions:write for consent changes.",
         );
     assert!(ran.error_output().is_empty(), "{}", ran.error_output());
     assert_clean(&ran);

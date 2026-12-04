@@ -15,8 +15,9 @@ pub async fn check(console: &mut Console, klaviyo: Inject<Klaviyo>) -> laravel::
         Ok(Some(account)) => {
             console.line(format!("Klaviyo accepted the key. Account: {account}"));
             console.line(
-                "This check reads the account only. To send, the key also needs the scopes profiles:write, \
-                 events:write, lists:write and subscriptions:write.",
+                "This check reads the account only. To send, the key also needs: profiles:write for profiles; \
+                 events:write for events; lists:write and profiles:write for list members; lists:write, \
+                 profiles:write and subscriptions:write for consent changes.",
             );
             Ok(0)
         }

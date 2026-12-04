@@ -118,7 +118,7 @@ pub async fn sync_user(klaviyo: &Klaviyo, user: &User) {
 `send` checks the operation, queues one job and returns. The job sends the profile to
 `POST /api/profile-import`, which creates or updates it.
 
-**Send the whole profile each time.** Each `send` makes its own request. An import that still
+**Send the whole profile each time.** Each `send` queues its own job. An import that still
 waits when a newer import of the same profile is accepted is not sent (see
 [A newer import wins](#a-newer-import-wins)). A call that sets only `last_name` can so drop a
 waiting call that set `first_name`. Each `send(profile)` must carry every attribute your
@@ -337,8 +337,9 @@ How it works:
 - **`RateLimited` comes before `is_transient()`.** A 429 is transient, but it must not count as an
   error. `retry_after` is `None` when Klaviyo sent no number of seconds. The job then waits 10
   seconds, as the package's own jobs do.
-- **`PhoneIgnored` fails the job.** Klaviyo recorded the email part of the request and ignored the
-  phone number. A retry would change nothing. Fix the number, then send the SMS consent again.
+- **`PhoneIgnored` fails the job.** Klaviyo accepted the request and ignored the SMS change, a
+  grant or a revocation. A retry would change nothing. Fix the number, then send the intended SMS
+  change again, a revocation included.
 - **Store first, then dispatch.** Inside a database transaction, the framework holds the dispatch
   until the commit.
 - **`send_now` reads no rate-limit hold of the package.** The 429 itself tells the job how long
@@ -468,7 +469,9 @@ The limits:
 
 - It needs the shared cache store described above.
 - Two imports in flight at the same moment can still cross. Klaviyo keeps the one it processed
-  last.
+  last. The check and the entry take no lock, so with more than one worker a quick burst of sends
+  for one profile can run at the same time and cross. This is the common case for bursts, not a
+  rare one.
 - An entry lives 25 hours. A failed import that you retry later than that is sent as it was
   stored. Do not retry old failed imports: send the profile again.
 - Two imports that share no identifier are not compared, for example one by email alone and one by
@@ -477,8 +480,9 @@ The limits:
   order with an import.
 - It has nothing to do with consent. The package queues no consent change.
 
-The package does not debounce. Ten `send` calls for one profile make ten requests, and each
-counts against the import limit (75/s, 750/m). The queue's own debounce keeps the job pushed last,
+The package does not debounce. Ten `send` calls for one profile queue ten jobs and can make ten
+requests, each counted against the import limit (75/s, 750/m). A job whose import is older than
+an accepted one stops before its request. The queue's own debounce keeps the job pushed last,
 which is not always the newest `send`: a dispatch inside a database transaction waits for the
 commit.
 
@@ -637,7 +641,7 @@ laravel klaviyo:check
 
 | Exit | When | Output |
 | --- | --- | --- |
-| 0 | Klaviyo answered 200 with an account ID. | "Klaviyo accepted the key. Account: …" and a line that names the four write scopes, on standard output. |
+| 0 | Klaviyo answered 200 with an account ID. | "Klaviyo accepted the key. Account: …" and a line that names the write scopes each kind of operation needs, on standard output. |
 | 2 | Klaviyo answered 403. The key is valid but has no `accounts:read` scope. | A line on standard error. The account and the write scopes are not confirmed. |
 | 1 | Anything else: no account ID, another 2xx, 401, 429, a failed connection, or the package is off. | The error on standard error. |
 
