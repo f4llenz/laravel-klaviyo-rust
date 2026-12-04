@@ -66,30 +66,28 @@ impl fmt::Debug for DeliveryFailed {
     }
 }
 
-/// What a job stores: the operation, when `send` took it and the ID `send` gave it. The stored form
-/// has no place for a consent change.
+/// What a job stores: the operation and, for a profile import, the stamp `send` gave it. The stored
+/// form has no place for a consent change.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Stored {
     pub(crate) operation: Queued,
-    /// When `send` took the operation, in Unix milliseconds.
-    pub(crate) sent_at: i64,
-    /// A UUID v7 that `send` gave the operation; the same on every attempt.
-    pub(crate) id: String,
+    /// The order of a profile import; `None` for any other operation.
+    pub(crate) stamp: Option<guard::Stamp>,
 }
 
-/// A payload that does not fit gives one fixed message, never serde's.
+/// A payload that does not fit gives one fixed message, never serde's. A field of another shape,
+/// such as an earlier build's, does not fit.
 impl<'de> Deserialize<'de> for Stored {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Form {
             operation: Queued,
-            sent_at: i64,
-            id: String,
+            stamp: Option<guard::Stamp>,
         }
         let value = serde_json::Value::deserialize(deserializer).map_err(|_| D::Error::custom(DOES_NOT_FIT))?;
-        let Form { operation, sent_at, id } =
-            serde_json::from_value(value).map_err(|_| D::Error::custom(DOES_NOT_FIT))?;
-        Ok(Self { operation, sent_at, id })
+        let Form { operation, stamp } = serde_json::from_value(value).map_err(|_| D::Error::custom(DOES_NOT_FIT))?;
+        Ok(Self { operation, stamp })
     }
 }
 
@@ -132,7 +130,7 @@ fn seconds(wait_ms: i64) -> i64 {
 
 /// One attempt of the job.
 async fn run(stored: Stored, klaviyo: &Klaviyo, attempt: &Attempt, window: i64) -> laravel::Result<()> {
-    let (operation, stamp) = (Operation::from(stored.operation), (stored.sent_at, stored.id));
+    let (operation, stamp) = (Operation::from(stored.operation), stored.stamp);
     let (kind, reference) = (operation.kind(), operation.reference().map(str::to_owned));
     let failed = |error: Error| DeliveryFailed {
         operation: kind,
@@ -150,7 +148,9 @@ async fn run(stored: Stored, klaviyo: &Klaviyo, attempt: &Attempt, window: i64) 
         return Ok(());
     }
     // Deleted, not failed: a `failed_jobs` row would let `queue:retry` send the old import later.
-    if guard::superseded(&operation.guards(), &stamp).await {
+    if let Some(stamp) = &stamp
+        && guard::superseded(&operation.guards(), stamp).await
+    {
         notify(failed(Error::Superseded)).await;
         attempt.delete();
         return Ok(());
@@ -175,8 +175,8 @@ async fn run(stored: Stored, klaviyo: &Klaviyo, attempt: &Attempt, window: i64) 
     }
     match klaviyo.deliver(&operation, !sync).await {
         Ok(receipt) => {
-            if matches!(operation, Operation::Profile(_)) {
-                guard::write_stamp(&import_guards(&operation, &receipt), &stamp).await;
+            if let Some(stamp) = &stamp {
+                guard::write_stamp(&import_guards(&operation, &receipt), stamp).await;
             }
             notify(Delivered {
                 operation: kind,
@@ -307,10 +307,10 @@ mod tests {
     }
 
     fn stored(operation: impl Into<Queued>) -> Stored {
+        let operation = operation.into();
         Stored {
-            operation: operation.into(),
-            sent_at: guard::send_time(),
-            id: laravel::str::uuid7().to_string(),
+            stamp: matches!(operation, Queued::Profile(_)).then(guard::stamp),
+            operation,
         }
     }
 
@@ -373,15 +373,23 @@ mod tests {
             job.connection() == "redis"
                 && job.queue() == "klaviyo"
                 && matches!(job.job().stored.operation, Queued::Profile(_))
-                && job.job().stored.sent_at > 0
-                && job.job().stored.id.len() == 36
+                && job
+                    .job()
+                    .stored
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.at > 0 && stamp.id.len() == 36)
         });
+        // Only a profile import takes a stamp.
         queue.assert_pushed_where::<Deliver>(|job| {
             job.connection() == "redis"
                 && job.queue() == "klaviyo"
                 && matches!(&job.job().stored.operation, Queued::Event(event) if event.time.is_some())
+                && job.job().stored.stamp.is_none()
         });
-        queue.assert_pushed_where::<Deliver>(|job| matches!(&job.job().stored.operation, Queued::AddToList(_)));
+        queue.assert_pushed_where::<Deliver>(|job| {
+            matches!(&job.job().stored.operation, Queued::AddToList(_)) && job.job().stored.stamp.is_none()
+        });
     }
 
     #[laravel::test(app = turned_off)]
@@ -444,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_stored_operation_that_does_not_fit_gives_one_fixed_message() {
-        let wrap = |operation: serde_json::Value| json!({ "operation": operation, "sent_at": 1, "id": "x" });
+        let wrap = |operation: serde_json::Value| json!({ "operation": operation, "stamp": null });
         let shapes = [
             wrap(json!({ "Profile": "Sentinel@Example.com" })),
             wrap(json!({ "Event": { "metric": 5, "profile": {}, "unique_id": "Sentinel@Example.com" } })),
@@ -453,8 +461,10 @@ mod tests {
             // A consent change has no stored form.
             wrap(json!({ "Subscribe": { "email": "Sentinel@Example.com", "email_consent": "Marketing" } })),
             wrap(json!({ "Unsubscribe": { "email": "Sentinel@Example.com", "email_consent": "Marketing" } })),
-            json!({ "operation": { "Profile": { "email": "a@example.test" } }, "sent_at": "Sentinel@Example.com", "id": "x" }),
-            // The operation alone, without the send time and the ID.
+            json!({ "operation": { "Profile": { "email": "a@example.test" } }, "stamp": "Sentinel@Example.com" }),
+            // An earlier build's shape, with the send time and the ID beside the operation.
+            json!({ "operation": { "Profile": { "email": "a@example.test" } }, "sent_at": 1, "id": "x" }),
+            // The operation alone, without the stamp.
             json!({ "Profile": { "email": "Sentinel@Example.com" } }),
             json!("Sentinel@Example.com"),
         ];
@@ -464,14 +474,15 @@ mod tests {
         }
         let good = Stored {
             operation: Profile::new().email("a@example.test").into(),
-            sent_at: 1_796_332_326_000,
-            id: "01938a6e-0000-7000-8000-000000000000".into(),
+            stamp: Some(guard::Stamp {
+                at: 1_796_332_326_000,
+                process: "p".into(),
+                sequence: 7,
+                id: "01938a6e-0000-7000-8000-000000000000".into(),
+            }),
         };
         let loaded: Stored = serde_json::from_value(serde_json::to_value(&good).unwrap()).unwrap();
-        assert_eq!(
-            (loaded.operation, loaded.sent_at, loaded.id),
-            (good.operation, good.sent_at, good.id)
-        );
+        assert_eq!((loaded.operation, loaded.stamp), (good.operation, good.stamp));
     }
 
     #[test]
@@ -883,7 +894,7 @@ mod tests {
         // An event has no stamp, and another profile is not held.
         app.job(event_job()).await.assert_succeeded();
         let mut other = stored(Profile::new().email("other@example.test"));
-        other.sent_at = 0;
+        other.stamp.as_mut().unwrap().at = 0;
         app.job(Deliver { stored: other }).await.assert_succeeded();
     }
 
@@ -932,13 +943,14 @@ mod tests {
         let http = client::fake()
             .with("a.klaviyo.com/api/profile-import", imported("01ID"))
             .prevent_stray_requests();
-        // One process never gives two imports one time, also when the clock stands still.
+        // One process orders two imports of one millisecond by their place.
         let first = stored(Profile::new().email("a@example.test").property("step", 1));
         let mut second = stored(Profile::new().email("a@example.test").property("step", 2));
-        assert!(second.sent_at > first.sent_at);
-        // Two processes can: one time, two IDs.
-        second.sent_at = first.sent_at;
-        assert_ne!(first.id, second.id);
+        let (one, two) = (first.stamp.as_ref().unwrap(), second.stamp.as_mut().unwrap());
+        assert_eq!(one.at, two.at);
+        // Two processes do not: one millisecond, two processes, two IDs.
+        two.process = "another process".into();
+        assert_ne!(one.id, two.id);
         app.job(Deliver { stored: second.clone() }).await.assert_succeeded();
         app.job(Deliver { stored: first }).await.assert_deleted();
         http.assert_sent_count(1);

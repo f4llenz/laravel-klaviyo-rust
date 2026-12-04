@@ -41,8 +41,9 @@ pub enum Error {
         status: u16,
     },
     /// Klaviyo accepted the request and ignored its phone number, so the SMS change (a grant or a
-    /// revocation) did not apply. Any other part of the request was accepted. The same request
-    /// again changes nothing: fix the number, then send the intended SMS change again.
+    /// revocation) did not apply. Klaviyo accepted any email part for processing; with double
+    /// opt-in, the person still has to confirm it. Correct the number, then send only the intended
+    /// SMS change again.
     #[error("Klaviyo accepted the request and ignored the phone number")]
     PhoneIgnored,
     /// A queued import was not sent, because a newer import of the same profile was already

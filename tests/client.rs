@@ -115,15 +115,17 @@ async fn send_now_sends_each_operation_with_its_method_url_and_headers(app: Appl
 }
 
 #[laravel::test(app = create)]
-async fn a_list_id_stays_one_path_segment_and_a_dot_segment_is_refused(app: Application) {
+async fn a_list_id_is_letters_digits_underscores_and_hyphens(app: Application) {
     let http = client::fake().with("a.klaviyo.com/*", 204).prevent_stray_requests();
     let klaviyo = app.resolve::<Klaviyo>().await;
+    let longest = "Y6nR_-".repeat(10) + "Lr00";
     klaviyo
-        .send_now(ListMembers::new("../accounts?x=1#y", Member::ProfileId("01ID".into())))
+        .send_now(ListMembers::new(longest.clone(), Member::ProfileId("01ID".into())))
         .await
         .unwrap();
-    http.assert_sent(|request| request.url() == format!("{API}/lists/..%2Faccounts%3Fx=1%23y/relationships/profiles"));
-    for list in [".", "..", "", " "] {
+    http.assert_sent(|request| request.url() == format!("{API}/lists/{longest}/relationships/profiles"));
+    let too_long = longest + "x";
+    for list in [".", "..", "", " ", "../accounts?x=1#y", "a b", "Liste\u{e9}", &too_long] {
         let error = klaviyo
             .send_now(ListMembers::new(list, Member::ProfileId("01ID".into())))
             .await
@@ -140,6 +142,21 @@ async fn a_list_id_stays_one_path_segment_and_a_dot_segment_is_refused(app: Appl
         assert_eq!(invalid(error), InvalidOperation::ListId, "{list:?}");
     }
     http.assert_sent_count(1);
+}
+
+#[laravel::test(app = create)]
+async fn a_list_id_holding_an_address_is_refused_with_no_request_and_no_log_line(app: Application) {
+    let capture = Capture::install();
+    let http = client::fake()
+        .with("a.klaviyo.com/api/lists/*", 404)
+        .prevent_stray_requests();
+    let klaviyo = app.resolve::<Klaviyo>().await;
+    let member = ListMembers::new("list-sentinel@example.test", Member::ProfileId("01ID".into()));
+    let result = klaviyo.send_now(member).await;
+    let logged = capture.text();
+    assert!(!logged.contains("list-sentinel"), "{logged}");
+    http.assert_nothing_sent();
+    assert_eq!(invalid(result.unwrap_err()), InvalidOperation::ListId);
 }
 
 #[laravel::test(app = create)]

@@ -93,7 +93,9 @@ impl Subscription {
         self
     }
 
-    /// Names the profile by its email address. This is no email consent.
+    /// The profile's email address, with no email consent: email consent needs an explicit email
+    /// channel, [`Subscription::email`]. Klaviyo sets the address on the profile, so it can replace
+    /// the stored email. With [`Subscription::profile_id`], Klaviyo finds the profile by the ID.
     #[must_use]
     pub fn email_address(mut self, address: impl Into<String>) -> Self {
         self.email = Some(address.into());

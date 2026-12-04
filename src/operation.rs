@@ -27,9 +27,14 @@ fn rfc3339(unix_seconds: i64) -> Option<String> {
         .map(|time| time.to_string())
 }
 
-/// A list ID that stays one path segment: not blank, and not `.` or `..`.
+/// A list ID of Klaviyo's form: 1 to 64 ASCII letters, digits, `_` or `-`. So it is one path
+/// segment and never a dot segment, and an address given by mistake is refused before a request
+/// whose URL a log line would hold.
 fn is_list_id(list: &str) -> bool {
-    !matches!(list.trim(), "" | "." | "..")
+    (1..=64).contains(&list.len())
+        && list
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// Set and not blank.
@@ -693,8 +698,8 @@ pub enum InvalidOperation {
     /// A phone number is not `+` and 1 to 15 digits, of which the first is not 0.
     #[error("the phone number is not in E.164 form")]
     PhoneNotE164,
-    /// A list ID is blank, `.` or `..`.
-    #[error("the list ID is blank or a dot segment")]
+    /// A list ID is not 1 to 64 ASCII letters, digits, `_` or `-`.
+    #[error("the list ID is not 1 to 64 letters, digits, `_` or `-`")]
     ListId,
     /// A latitude, a longitude or an event's value is NaN or infinite.
     #[error("a number is not finite")]
@@ -772,7 +777,7 @@ mod tests {
             Event::new("x".repeat(127), profile()).into(),
             event().value(49.9, "USD").time(NOW).into(),
             ListMembers::new("Y6nRLr", Member::Email("ann@example.test".into())).into(),
-            ListMembers::new("../x", Member::ProfileId("01ID".into())).into(),
+            ListMembers::new("a".repeat(64), Member::ProfileId("01ID".into())).into(),
             subscription().into(),
             Subscription::new().sms("+16505550100", SmsConsent::Marketing).into(),
             Subscription::new()
@@ -830,6 +835,15 @@ mod tests {
             (ListId, ListMembers::new(".", Member::ProfileId("01ID".into())).into()),
             (ListId, ListMembers::new(" ", Member::ProfileId("01ID".into())).into()),
             (ListId, subscription().list("..").into()),
+            (
+                ListId,
+                ListMembers::new("../x", Member::ProfileId("01ID".into())).into(),
+            ),
+            (
+                ListId,
+                ListMembers::new("a".repeat(65), Member::ProfileId("01ID".into())).into(),
+            ),
+            (ListId, subscription().list("ann@example.test").into()),
             (NotFinite, event().value(f64::NAN, "USD").into()),
             (NotFinite, event().value(f64::INFINITY, "USD").into()),
             (NotFinite, located(f64::NAN).into()),

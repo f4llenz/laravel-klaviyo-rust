@@ -13,3 +13,5 @@ All notable changes will be documented here.
   debounce keeps the job pushed last, which can be the older import when a dispatch waits for a
   transaction's commit. The newest `send` wins through the import stamp, with the limits the README
   lists.
+- A list ID must be 1 to 64 ASCII letters, digits, `_` or `-`. Any other value is refused with
+  `InvalidOperation::ListId` before any request.

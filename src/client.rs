@@ -135,9 +135,8 @@ impl Klaviyo {
             return Ok(());
         }
         let stored = Stored {
+            stamp: matches!(operation, Queued::Profile(_)).then(guard::stamp),
             operation,
-            sent_at: guard::send_time(),
-            id: laravel::str::uuid7().to_string(),
         };
         let mut pending = Deliver { stored }.dispatch();
         if let Some(connection) = config.queue_connection.as_deref() {
@@ -184,9 +183,8 @@ impl Klaviyo {
         if !live.config.is_enabled() {
             return Err(Error::Disabled);
         }
-        // The time of this call: a queued import that `send` took before it is older.
-        let stamp =
-            matches!(operation, Operation::Profile(_)).then(|| (guard::send_time(), laravel::str::uuid7().to_string()));
+        // The stamp of this call: a queued import that `send` took before it is older.
+        let stamp = matches!(operation, Operation::Profile(_)).then(guard::stamp);
         let receipt = match self.deliver(&operation, false).await {
             Ok(receipt) => receipt,
             Err(Failure::Failed { error, .. }) => return Err(error),

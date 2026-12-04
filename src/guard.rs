@@ -1,10 +1,11 @@
-//! The keyed hash, the send time, the import stamps and the rate-limit "not before" entries.
-use std::sync::atomic::{AtomicI64, Ordering};
+//! The keyed hash, the import stamps and the rate-limit "not before" entries.
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::prelude::*;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::config::KlaviyoConfig;
@@ -18,8 +19,26 @@ pub(crate) const LONGEST_HOLD: i64 = 365 * 86_400;
 /// The framework's error text for a cache store that has no locks.
 const NO_LOCKS: &str = "this cache store doesn't support locks";
 
-/// When `send` or `send_now` took an import, in Unix milliseconds, and the ID it gave the import.
-pub(crate) type Stamp = (i64, String);
+/// The order of a profile import, which `send` or `send_now` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stamp {
+    /// When the import was taken, in Unix milliseconds of the wall clock.
+    pub(crate) at: i64,
+    /// A random ID of the process that took the import.
+    pub(crate) process: String,
+    /// The import's place among the imports this process took.
+    pub(crate) sequence: u64,
+    /// The import's own ID; the same on every attempt.
+    pub(crate) id: String,
+}
+
+impl Stamp {
+    /// Whether this import is newer than `other`: taken in a later millisecond, or in the same
+    /// millisecond and later by the same process. Of two processes, one millisecond orders nothing.
+    fn after(&self, other: &Self) -> bool {
+        self.at > other.at || (self.at == other.at && self.process == other.process && self.sequence > other.sequence)
+    }
+}
 
 /// HMAC-SHA256 of `input` as 64 hex characters, under the application key, or under the private
 /// API key when the application has none. It names a person in a cache key without their address.
@@ -41,19 +60,16 @@ pub(crate) fn keyed(input: &str) -> String {
         .collect()
 }
 
-/// The time `send` and `send_now` give an import, in Unix milliseconds: `laravel::now()`, but never
-/// a value this process gave before. So two calls of one process have two times, in the order of
-/// the calls, also when the clock stands still or steps back.
-pub(crate) fn send_time() -> i64 {
-    static LAST: AtomicI64 = AtomicI64::new(i64::MIN);
-    let now = laravel::now().timestamp().as_millisecond();
-    let mut last = LAST.load(Ordering::Relaxed);
-    loop {
-        let next = now.max(last.saturating_add(1));
-        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(seen) => last = seen,
-        }
+/// A new import's stamp: the wall clock, this process and its next place in this process. Only
+/// profile imports take one, so other operations do not count.
+pub(crate) fn stamp() -> Stamp {
+    static PROCESS: LazyLock<String> = LazyLock::new(|| laravel::str::uuid().to_string());
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    Stamp {
+        at: now_ms(),
+        process: PROCESS.clone(),
+        sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        id: laravel::str::uuid7().to_string(),
     }
 }
 
@@ -111,24 +127,20 @@ fn stamp_key(guard: &str) -> String {
 }
 
 /// Notes that Klaviyo accepted an import, under every guard of the profile, so an older import of
-/// the same profile is not sent after it. A stored stamp with the same time or a later one stays:
-/// of two stamps with one time, the first accepted wins.
+/// the same profile is not sent after it. A stored stamp stays unless this one is newer: of two
+/// processes' stamps with one time, the first accepted wins.
 pub(crate) async fn write_stamp(guards: &[String], stamp: &Stamp) {
     for guard in guards {
-        keep_later(&stamp_key(guard), stamp, STAMP_LIFETIME_MS, |new, stored| {
-            stored.0 < new.0
-        })
-        .await;
+        keep_later(&stamp_key(guard), stamp, STAMP_LIFETIME_MS, Stamp::after).await;
     }
 }
 
-/// Whether another import of the same profile that is not older was accepted: one with a later
-/// time, or one with the same time and another ID. A missing entry, the import's own entry and a
-/// cache error all mean "send".
+/// Whether another import of the same profile was accepted that this one is not newer than. A
+/// missing entry, the import's own entry and a cache error all mean "send".
 pub(crate) async fn superseded(guards: &[String], stamp: &Stamp) -> bool {
     for guard in guards {
         match laravel::cache::get::<Stamp>(&stamp_key(guard)).await {
-            Ok(Some((at, id))) if at > stamp.0 || (at == stamp.0 && id != stamp.1) => return true,
+            Ok(Some(stored)) if stored.id != stamp.id && !stamp.after(&stored) => return true,
             Ok(_) => {}
             Err(_) => tracing::warn!("klaviyo: a cache entry could not be read"),
         }
@@ -224,8 +236,19 @@ mod tests {
         laravel::cache::get::<Stamp>(&stamp_key(guard)).await.unwrap()
     }
 
+    /// A stamp of the process `process`, with its place in that process.
+    fn stamp_of(at: i64, process: &str, sequence: u64, id: &str) -> Stamp {
+        Stamp {
+            at,
+            process: process.to_owned(),
+            sequence,
+            id: id.to_owned(),
+        }
+    }
+
+    /// A stamp of a process of its own.
     fn stamp(at: i64, id: &str) -> Stamp {
-        (at, id.to_owned())
+        stamp_of(at, id, 0, id)
     }
 
     #[laravel::test(app = create)]
@@ -268,17 +291,17 @@ mod tests {
     }
 
     #[laravel::test(app = create)]
-    async fn the_send_time_never_repeats_and_follows_the_clock(app: Application) {
+    async fn a_stamp_holds_the_clock_and_its_place_in_this_process(app: Application) {
         app.freeze_time();
         let now = laravel::now().timestamp().as_millisecond();
-        let first = send_time();
-        let second = send_time();
-        assert!(second > first, "{first} {second}");
-        // Another test of this process may have given a later value; the clock is the floor.
-        assert!(first >= now);
+        let (first, second) = (super::stamp(), super::stamp());
+        assert_eq!((first.at, second.at), (now, now));
+        assert_eq!(first.process, second.process);
+        assert!(second.sequence > first.sequence);
+        assert_ne!(first.id, second.id);
+        assert!(second.after(&first) && !first.after(&second));
         app.travel(1.hours());
-        let later = send_time();
-        assert!(later >= now + 3_600_000 && later > second, "{later}");
+        assert_eq!(super::stamp().at, now + 3_600_000);
     }
 
     #[laravel::test(app = create)]
@@ -295,6 +318,14 @@ mod tests {
         write_stamp(&guards[..1], &stamp(90, "d")).await;
         assert_eq!(stored(&guards[0]).await, Some(stamp(90, "d")));
         assert_eq!(stored(&guards[1]).await, Some(stamp(60, "a")));
+        // In one millisecond, the later stamp of the same process replaces the earlier one.
+        write_stamp(&guards[..1], &stamp_of(90, "p", 2, "e")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp(90, "d")));
+        write_stamp(&guards[..1], &stamp_of(100, "p", 2, "e")).await;
+        write_stamp(&guards[..1], &stamp_of(100, "p", 3, "f")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp_of(100, "p", 3, "f")));
+        write_stamp(&guards[..1], &stamp_of(100, "p", 1, "g")).await;
+        assert_eq!(stored(&guards[0]).await, Some(stamp_of(100, "p", 3, "f")));
         // The key holds no part of the address.
         assert!(!stamp_key(&guards[0]).contains("example"));
     }
@@ -308,13 +339,18 @@ mod tests {
         write_stamp(&guards[1..], &stamp(60, "a")).await;
         // Its own entry: send again.
         assert!(!superseded(&guards, &stamp(60, "a")).await);
-        // An older one is superseded; so is one of the same time with another ID.
+        // An older one is superseded; so is one of the same time from another process.
         assert!(superseded(&guards, &stamp(59, "b")).await);
         assert!(superseded(&guards, &stamp(60, "b")).await);
         assert!(!superseded(&guards, &stamp(61, "b")).await);
         // One guard is enough.
         assert!(superseded(&guards[1..], &stamp(59, "b")).await);
         assert!(!superseded(&guards[..1], &stamp(59, "b")).await);
+        // In one millisecond, the same process orders its stamps by their place.
+        write_stamp(&guards[..1], &stamp_of(90, "p", 5, "c")).await;
+        assert!(superseded(&guards[..1], &stamp_of(90, "p", 4, "d")).await);
+        assert!(!superseded(&guards[..1], &stamp_of(90, "p", 6, "d")).await);
+        assert!(superseded(&guards[..1], &stamp_of(90, "q", 6, "d")).await);
     }
 
     #[laravel::test(app = create)]
@@ -340,14 +376,10 @@ mod tests {
         let contender = laravel::cache::lock(&format!("{}:lock", stamp_key(&guard)), 5.seconds()).unwrap();
         assert!(contender.acquire().await.unwrap());
         // This write waits a second for the lock, then writes nothing.
-        assert!(
-            !keep_later(&stamp_key(&guard), &stamp(90, "a"), 60_000, |new, stored| stored.0
-                < new.0)
-            .await
-        );
+        assert!(!keep_later(&stamp_key(&guard), &stamp(90, "a"), 60_000, Stamp::after).await);
         assert_eq!(stored(&guard).await, None);
         // The contender writes and lets go; nothing replaced its value.
-        write_later(&stamp_key(&guard), &stamp(120, "b"), 60, |new, stored| stored.0 < new.0)
+        write_later(&stamp_key(&guard), &stamp(120, "b"), 60, Stamp::after)
             .await
             .unwrap();
         assert!(contender.release().await.unwrap());

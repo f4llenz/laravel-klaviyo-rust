@@ -690,3 +690,47 @@ fn a_listener_panic_message_is_not_printed() {
     assert!(output.status.success() && text.contains("1 passed"), "{text}");
     assert!(!text.contains(LISTENER_PANIC), "{text}");
 }
+
+#[laravel::test(app = create)]
+async fn a_busy_producer_does_not_drop_a_newer_import_from_another_process(app: Application) {
+    app.freeze_time();
+    let events = laravel::event::fake();
+    let klaviyo = app.resolve::<Klaviyo>().await;
+    let http = client::fake()
+        .with("a.klaviyo.com/api/profile-import", imported())
+        .prevent_stray_requests();
+    let wall = laravel::now().timestamp().as_millisecond();
+    let profile = |step| Profile::new().email("busy@example.test").property("step", step);
+    // More than a thousand operations in one millisecond, then an import.
+    for _ in 0..1_100 {
+        klaviyo.send(event()).await.unwrap();
+    }
+    klaviyo.send(profile(1)).await.unwrap();
+    // The import's time is the wall clock's: the operations before it did not move it.
+    let at = db::query!("SELECT json_extract(payload, '$.data.stored.stamp.at') FROM jobs ORDER BY id DESC LIMIT 1")
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(at, wall);
+    db::query!("DELETE FROM jobs WHERE id != (SELECT MAX(id) FROM jobs)")
+        .delete()
+        .await
+        .unwrap();
+    work(&app).await;
+    assert_eq!(steps(&http), [1]);
+    // A second later, another process queues a newer import of the same profile, at its wall clock.
+    app.travel(1.seconds());
+    klaviyo.send(profile(2)).await.unwrap();
+    let later = wall + 1_000;
+    db::query!(
+        "UPDATE jobs SET payload = json_set(payload, '$.data.stored.stamp.at', {later}, '$.data.stored.stamp.process', 'another process')"
+    )
+    .update()
+    .await
+    .unwrap();
+    work(&app).await;
+    assert_eq!(steps(&http), [1, 2]);
+    assert_eq!(rows().await, (0, 0));
+    events.assert_not_dispatched::<DeliveryFailed>();
+}

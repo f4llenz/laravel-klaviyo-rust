@@ -195,6 +195,10 @@ pub async fn joined_waitlist(klaviyo: &Klaviyo, user_id: u64, email: &str) -> Re
 }
 ```
 
+A list ID is 1 to 64 ASCII letters, digits, `_` or `-`, the form of Klaviyo's list IDs. The package
+refuses any other value with `InvalidOperation::ListId`, before any request, so an address passed
+by mistake never reaches a URL or a log. This applies to `ListMembers` and to `Subscription::list`.
+
 Send a list member once, when the person joins. Do not send it with every profile sync: the list
 endpoint has Klaviyo's lowest rate limit. A `Profile` has no lists.
 
@@ -223,9 +227,12 @@ Consent is explicit and typed. The package never assumes consent.
   A box that says "send me order updates by text" is `Transactional`, not `Marketing`.
 - The request names only the channels you gave a consent for. There is no default channel. A
   subscription without a consent is refused with `InvalidOperation::NoConsent`.
-- `email_address(address)` names the profile by its email address and gives no email consent. Use
-  it to add an SMS consent to a known email profile:
-  `Subscription::new().email_address(address).sms(phone, SmsConsent::Marketing)`.
+- `email_address(address)` gives the profile's email address and no email consent. Use it to add
+  an SMS consent to a known email profile:
+  `Subscription::new().email_address(address).sms(phone, SmsConsent::Marketing)`. With
+  `profile_id(id)`, Klaviyo finds the profile by the ID. An address without an email consent is set
+  on the profile, so it can replace the profile's stored email. Email consent needs an explicit
+  email channel: `email(address, EmailConsent::Marketing)`.
 - A profile import, an event or a list member never changes consent.
 
 What Klaviyo does with it:
@@ -338,8 +345,8 @@ How it works:
   error. `retry_after` is `None` when Klaviyo sent no number of seconds. The job then waits 10
   seconds, as the package's own jobs do.
 - **`PhoneIgnored` fails the job.** Klaviyo accepted the request and ignored the SMS change, a
-  grant or a revocation. A retry would change nothing. Fix the number, then send the intended SMS
-  change again, a revocation included.
+  grant or a revocation. A retry would not apply the SMS change. Correct the number, then send
+  only the intended SMS change again, a revocation included.
 - **Store first, then dispatch.** Inside a database transaction, the framework holds the dispatch
   until the commit.
 - **`send_now` reads no rate-limit hold of the package.** The 429 itself tells the job how long
@@ -367,7 +374,9 @@ pub async fn offers_opt_in(klaviyo: &Klaviyo, email: &str, phone_e164: &str) {
     match klaviyo.send_now(consent).await {
         Ok(_) => {}
         Err(Error::PhoneIgnored) => {
-            // The email consent is recorded. The number was not usable.
+            // Klaviyo accepted the email part for processing; with double opt-in, the person
+            // still has to confirm. The number was not usable: correct it, then resend only the
+            // intended SMS change.
         }
         Err(error) => tracing::warn!(%error, "klaviyo: the consent was not sent"),
     }
@@ -455,12 +464,15 @@ the holds: it returns `Error::RateLimited { retry_after }`, and you decide.
 
 ### A newer import wins
 
-Each queued profile import carries the time `send` took it and an ID of its own. After Klaviyo
-accepts an import, the package writes that pair to the cache, for 25 hours. It writes it under
-every identifier of the profile and under the profile ID that Klaviyo returned. Before every
-attempt, the job reads these entries. When an entry of one of its identifiers is newer, the import
-is not sent. The job deletes itself and dispatches `DeliveryFailed` with "a newer change for the
-same profile was already sent".
+Each queued profile import carries a stamp: the wall-clock millisecond `send` took it, a random ID
+of the process, the import's place among that process's imports, and an ID of its own. Other
+operations carry no stamp. After Klaviyo accepts an import, the package writes its stamp to the
+cache, for 25 hours. It writes it under every identifier of the profile and under the profile ID
+that Klaviyo returned. Before every attempt, the job reads these entries. When an entry of one of
+its identifiers is newer, the import is not sent. An entry is newer when its millisecond is later,
+or, in the same millisecond, when the same process took it later. Of two processes' imports in one
+millisecond, the one accepted first stays and the other is not sent. The job deletes itself and
+dispatches `DeliveryFailed` with "a newer change for the same profile was already sent".
 
 `send_now(profile)` writes the entry too. A queued import from before the call is then not sent
 after it.
@@ -468,6 +480,8 @@ after it.
 The limits:
 
 - It needs the shared cache store described above.
+- It follows the clocks of the processes that call `send`. An import taken on a clock that is
+  behind, or that stepped back, counts as older.
 - Two imports in flight at the same moment can still cross. Klaviyo keeps the one it processed
   last. The check and the entry take no lock, so with more than one worker a quick burst of sends
   for one profile can run at the same time and cross. This is the common case for bursts, not a
