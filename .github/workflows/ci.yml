@@ -10,18 +10,11 @@ permissions:
 
 jobs:
   test:
-    name: test (${{ matrix.rust }})
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # The MSRV is `rust-version` in Cargo.toml.
-        rust: ["1.99", stable]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -36,3 +29,7 @@ jobs:
             echo "a todo!() is left in src" >&2
             exit 1
           fi
+      - name: Check the minimum Rust version (1.99)
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          cargo +1.99 check --all-targets

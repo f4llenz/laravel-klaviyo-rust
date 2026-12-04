@@ -1,5 +1,9 @@
 # Laravel Klaviyo for Rust
 
+[![Latest version](https://img.shields.io/crates/v/laravel-klaviyo-rust?style=flat-square)](https://crates.io/crates/laravel-klaviyo-rust)
+[![Tests](https://img.shields.io/github/actions/workflow/status/f4llenz/laravel-klaviyo-rust/ci.yml?branch=main&label=tests&style=flat-square)](https://github.com/f4llenz/laravel-klaviyo-rust/actions/workflows/ci.yml)
+[![Documentation](https://docs.rs/laravel-klaviyo-rust/badge.svg)](https://docs.rs/laravel-klaviyo-rust)
+
 Send profiles, events, list members and consent changes to the Klaviyo API from a
 [Laravel Rust](https://laravel.com/rust) application. The package queues profiles, events and list
 members. Its jobs retry transient errors and wait out Klaviyo's rate limits. An older profile
@@ -23,7 +27,7 @@ This is a v0 release, and so is Laravel Rust: the API can change before v1.0.
 Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.1.6.
 
 ```sh
-cargo add laravel-klaviyo-rust --git https://github.com/f4llenz/laravel-klaviyo-rust
+cargo add laravel-klaviyo-rust
 ```
 
 The library name is `laravel_klaviyo`. Register the service provider in `src/app.rs`:
@@ -776,6 +780,12 @@ Compared with Klaviyo's PHP SDK (`klaviyo/api`) and the Laravel packages
 | None of them has a test double. | `Klaviyo::fake()` with assertions. |
 | None of them checks a phone number or names a consent type. | An E.164 check, and `EmailConsent` and `SmsConsent`. |
 | None of them orders a grant and a revocation, or two updates of one profile. | No consent change waits in the package's queue, and an older profile import is not sent after a newer one, within the limits above. |
+
+## Contributing
+
+See [CONTRIBUTING](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/CONTRIBUTING.md).
+To report a vulnerability, see
+[SECURITY](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/SECURITY.md).
 
 ## Changelog
 
