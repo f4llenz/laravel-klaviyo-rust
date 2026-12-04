@@ -2,7 +2,7 @@
 
 All notable changes will be documented here.
 
-## Unreleased
+## 0.1.0 - 2026-12-04
 
 - First version, for `laravel-rust` 0.1.6. Adds `Profile`, `Event`, `ListMembers`, `Subscription`
   and `Unsubscription`; `Klaviyo` with `send` (queued, with retries, rate-limit waits and a check
