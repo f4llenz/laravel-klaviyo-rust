@@ -24,7 +24,7 @@ This is a v0 release, and so is Laravel Rust: the API can change before v1.0.
 
 ## Installation
 
-Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.1.6.
+Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.2.0.
 
 ```sh
 cargo add laravel-klaviyo-rust

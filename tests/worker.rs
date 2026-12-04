@@ -18,6 +18,8 @@ use serde_json::Value;
 
 const SUPERSEDED: &str = "a newer change for the same profile was already sent";
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 fn on_sqlite() -> ApplicationBuilder {
     // Under `target/tmp`, which `cargo clean` removes.
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -28,7 +30,7 @@ fn on_sqlite() -> ApplicationBuilder {
             ("DB_CONNECTION", "sqlite".to_owned()),
             ("DATABASE_URL", format!("sqlite://{}?mode=rwc", path.display())),
         ])
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .refresh_database()
 }
 

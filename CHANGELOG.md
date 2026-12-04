@@ -2,6 +2,11 @@
 
 All notable changes will be documented here.
 
+## Unreleased
+
+- Requires `laravel-rust` 0.2.0 (was 0.1.6). An application on `laravel-rust` 0.2 can now use
+  this crate. No API change in this crate.
+
 ## 0.1.0 - 2026-12-04
 
 - First version, for `laravel-rust` 0.1.6. Adds `Profile`, `Event`, `ListMembers`, `Subscription`
