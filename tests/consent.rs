@@ -97,6 +97,8 @@ impl ServiceProvider for AppProvider {
     }
 }
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 fn on_sqlite() -> ApplicationBuilder {
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("klaviyo-consent-{}.sqlite", laravel::str::uuid()));
@@ -109,7 +111,7 @@ fn on_sqlite() -> ApplicationBuilder {
             ("DB_CONNECTION", "sqlite".to_owned()),
             ("DATABASE_URL", format!("sqlite://{}?mode=rwc", path.display())),
         ])
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .refresh_database()
 }
 
