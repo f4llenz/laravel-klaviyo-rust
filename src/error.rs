@@ -41,8 +41,8 @@ pub enum Error {
         status: u16,
     },
     /// Klaviyo accepted the request and ignored its phone number. It recorded the rest of the
-    /// request, an email consent included, and not the SMS consent. The same request again changes
-    /// nothing: fix the number, then send the SMS consent again.
+    /// request, an email consent included, and not the SMS consent or its revocation. The same
+    /// request again changes nothing: fix the number, then send the SMS consent again.
     #[error("Klaviyo accepted the request and ignored the phone number")]
     PhoneIgnored,
     /// A queued import was not sent, because a newer import of the same profile was already

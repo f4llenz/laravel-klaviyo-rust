@@ -6,12 +6,18 @@ rust-version = "1.99"
 license = "MIT"
 description = "Klaviyo for Laravel Rust: profiles, events, lists and consent, with queued delivery that obeys rate limits."
 repository = "https://github.com/f4llenz/laravel-klaviyo-rust"
+documentation = "https://docs.rs/laravel-klaviyo-rust"
+readme = "README.md"
+keywords = ["laravel", "klaviyo", "email-marketing", "sms", "api"]
+categories = ["web-programming", "api-bindings"]
 
 [lib]
 name = "laravel_klaviyo"
 
 [dependencies]
 laravel-rust = { version = "0.1.6", default-features = false }
+# For `errors::panic::catch_unwind`, which `laravel-rust` does not re-export.
+laravel_core = { package = "laravel-rust-core", version = "0.1.6", default-features = false }
 hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

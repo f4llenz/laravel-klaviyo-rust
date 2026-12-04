@@ -1675,6 +1675,7 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "laravel-rust",
+ "laravel-rust-core",
  "serde",
  "serde_json",
  "sha2",

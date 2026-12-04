@@ -1,4 +1,6 @@
 //! The queued jobs, the waits for Klaviyo's rate limits, and the delivery events.
+use std::fmt;
+
 use laravel::config::queue::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::prelude::*;
@@ -10,6 +12,7 @@ use crate::client::{Failure, Klaviyo, import_guards};
 use crate::error::Error;
 use crate::guard;
 use crate::operation::{Operation, OperationKind, Queued};
+use crate::profile::Redacted;
 
 /// The wait, in seconds, after a 429 without a `Retry-After` of whole seconds.
 const DEFAULT_WAIT: i64 = 10;
@@ -17,8 +20,8 @@ const DEFAULT_WAIT: i64 = 10;
 /// The message of a stored payload that does not fit. Serde's own message can repeat the input.
 const DOES_NOT_FIT: &str = "the stored operation does not fit this version of the package";
 
-/// Klaviyo accepted an operation.
-#[derive(Debug, Clone, laravel::event::Event)]
+/// Klaviyo accepted an operation. `Debug` does not print `reference`.
+#[derive(Clone, laravel::event::Event)]
 pub struct Delivered {
     /// Which operation it was.
     pub operation: OperationKind,
@@ -29,8 +32,8 @@ pub struct Delivered {
 }
 
 /// An operation will not be sent: the job failed for good, the package was turned off while it
-/// waited, or a newer import of the profile was already sent.
-#[derive(Debug, Clone, laravel::event::Event)]
+/// waited, or a newer import of the profile was already sent. `Debug` does not print `reference`.
+#[derive(Clone, laravel::event::Event)]
 pub struct DeliveryFailed {
     /// Which operation it was.
     pub operation: OperationKind,
@@ -39,6 +42,28 @@ pub struct DeliveryFailed {
     /// Why: the package's error text, or a fixed text. It holds no personal data, no key and no
     /// text of Klaviyo's.
     pub error: String,
+}
+
+impl fmt::Debug for Delivered {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Delivered")
+            .field("operation", &self.operation)
+            .field("reference", &Redacted(&self.reference))
+            .field("profile_id", &self.profile_id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for DeliveryFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeliveryFailed")
+            .field("operation", &self.operation)
+            .field("reference", &Redacted(&self.reference))
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// What a job stores: the operation, when `send` took it and the ID `send` gave it. The stored form
@@ -86,34 +111,6 @@ impl Deliver {
     }
 }
 
-/// A profile import, queued. Imports of one profile that wait together are sent as one.
-#[derive(Debug, Queueable)]
-pub(crate) struct SyncProfile {
-    pub(crate) stored: Stored,
-}
-
-#[job(name = "klaviyo.sync-profile", debounce_for = 5.seconds(), max_wait = 30.seconds(),
-      retry_for = 24.hours(), max_errors = 3,
-      backoff = [10.seconds(), 1.minutes(), 5.minutes()], timeout = 45.seconds())]
-impl SyncProfile {
-    /// The keyed hash of the profile's first identifier, with its kind.
-    fn debounce_id(&self) -> String {
-        let identities = match &self.stored.operation {
-            Queued::Profile(profile) => profile.identities(),
-            _ => Vec::new(),
-        };
-        guard::keyed(identities.first().map_or("", String::as_str))
-    }
-
-    async fn handle(self, klaviyo: Inject<Klaviyo>, attempt: &Attempt) -> laravel::Result<()> {
-        run(self.stored, &klaviyo, attempt, window::<Self>()).await
-    }
-
-    async fn failed(self, error: &laravel::Error) {
-        report_failure(&self.stored.operation.into(), Self::NAME, error).await;
-    }
-}
-
 /// The job's `retry_for`, in seconds.
 fn window<J: Job>() -> i64 {
     J::options()
@@ -133,7 +130,7 @@ fn seconds(wait_ms: i64) -> i64 {
     wait_ms.saturating_add(999) / 1000
 }
 
-/// One attempt of either job.
+/// One attempt of the job.
 async fn run(stored: Stored, klaviyo: &Klaviyo, attempt: &Attempt, window: i64) -> laravel::Result<()> {
     let (operation, stamp) = (Operation::from(stored.operation), (stored.sent_at, stored.id));
     let (kind, reference) = (operation.kind(), operation.reference().map(str::to_owned));
@@ -247,13 +244,16 @@ async fn report_failure(operation: &Operation, job: &str, error: &laravel::Error
 }
 
 /// Dispatches a delivery event, best effort: a listener's error, panic or stall is logged with a
-/// fixed text and never changes how the job settles.
+/// fixed text and never changes how the job settles. A listener's panic is caught without the
+/// panic hook, so its message is not printed.
 async fn notify<E: Send + Sync + 'static>(event: E) {
-    let mut listeners = laravel::task::spawn(laravel::event::dispatch(event));
+    let mut listeners = laravel::task::spawn(laravel_core::errors::panic::catch_unwind(laravel::event::dispatch(
+        event,
+    )));
     match laravel::task::timeout(5.seconds(), &mut listeners).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(_))) => tracing::warn!("klaviyo: a delivery listener failed"),
-        Ok(Err(_)) => tracing::warn!("klaviyo: a delivery listener panicked"),
+        Ok(Ok(Ok(Ok(())))) => {}
+        Ok(Ok(Ok(Err(_)))) => tracing::warn!("klaviyo: a delivery listener failed"),
+        Ok(Ok(Err(_)) | Err(_)) => tracing::warn!("klaviyo: a delivery listener panicked"),
         Err(_) => {
             listeners.abort();
             tracing::warn!("klaviyo: a delivery listener did not finish in five seconds");
@@ -270,7 +270,6 @@ mod tests {
     use laravel::http::client;
     use laravel::testing::TestJobResult;
     use laravel::testing::prelude::*;
-    use sha2::Digest;
 
     use super::*;
     use crate::{Event, ListMembers, Member, Profile};
@@ -354,18 +353,6 @@ mod tests {
         assert_eq!(options.max_errors, Some(3));
         assert!(options.debounce_for.is_none());
         assert_eq!(window::<Deliver>(), 86_400);
-        let options = <SyncProfile as Job>::options();
-        assert_eq!(options.tries, None);
-        assert_eq!(options.max_errors, Some(3));
-        assert_eq!(
-            options.debounce_for.map(std::time::Duration::from),
-            Some(std::time::Duration::from_secs(5))
-        );
-        assert_eq!(
-            options.max_wait.map(std::time::Duration::from),
-            Some(std::time::Duration::from_secs(30))
-        );
-        assert_eq!(window::<SyncProfile>(), 86_400);
     }
 
     #[laravel::test(app = with_queue_settings)]
@@ -381,11 +368,11 @@ mod tests {
             .send(ListMembers::new("L", Member::Email("a@example.test".into())))
             .await
             .unwrap();
-        queue.assert_pushed_times::<SyncProfile>(1);
-        queue.assert_pushed_times::<Deliver>(2);
-        queue.assert_pushed_where::<SyncProfile>(|job| {
+        queue.assert_pushed_times::<Deliver>(3);
+        queue.assert_pushed_where::<Deliver>(|job| {
             job.connection() == "redis"
                 && job.queue() == "klaviyo"
+                && matches!(job.job().stored.operation, Queued::Profile(_))
                 && job.job().stored.sent_at > 0
                 && job.job().stored.id.len() == 36
         });
@@ -409,182 +396,15 @@ mod tests {
         queue.assert_nothing_pushed();
     }
 
-    #[laravel::test]
-    async fn a_profile_goes_on_the_plain_job_where_the_queue_refuses_a_delay() {
-        // A FIFO queue on SQS takes no delay, and the debounced job is pushed with one.
-        let cloud = |queue: &'static str, suffix: &'static str| {
-            format!(r#"{{"connection":{{"queue":"{queue}","suffix":"{suffix}"}}}}"#)
-        };
-        let cases: Vec<(Vec<(&str, String)>, bool)> = vec![
-            (
-                vec![("QUEUE_CONNECTION", "sqs".into()), ("SQS_QUEUE", "klaviyo.fifo".into())],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "sqs".into()),
-                    ("KLAVIYO_QUEUE", "klaviyo.fifo".into()),
-                ],
-                true,
-            ),
-            // The driver builds `klaviyo-live.fifo` from the queue and the suffix.
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "sqs".into()),
-                    ("SQS_QUEUE", "klaviyo".into()),
-                    ("SQS_SUFFIX", "-live.fifo".into()),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "sqs".into()),
-                    (
-                        "KLAVIYO_QUEUE",
-                        "https://sqs.us-east-1.amazonaws.com/1/klaviyo.fifo".into(),
-                    ),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "cloud".into()),
-                    ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", cloud("klaviyo.fifo", "")),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "cloud".into()),
-                    ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", cloud("default", "")),
-                    ("KLAVIYO_QUEUE", "klaviyo.fifo".into()),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "cloud".into()),
-                    ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", cloud("klaviyo", "-live.fifo")),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "cloud".into()),
-                    ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", cloud("default", "")),
-                    (
-                        "KLAVIYO_QUEUE",
-                        "https://sqs.us-east-1.amazonaws.com/1/klaviyo.fifo".into(),
-                    ),
-                ],
-                true,
-            ),
-            // A standard name with a standard suffix keeps the debounce.
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "sqs".into()),
-                    ("KLAVIYO_QUEUE", "klaviyo".into()),
-                    ("SQS_SUFFIX", "-live".into()),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "cloud".into()),
-                    ("LARAVEL_CLOUD_MANAGED_QUEUES_CONFIG", cloud("klaviyo", "-live")),
-                ],
-                false,
-            ),
-            // The driver adds no suffix to a queue URL.
-            (
-                vec![
-                    ("QUEUE_CONNECTION", "sqs".into()),
-                    ("SQS_SUFFIX", ".fifo".into()),
-                    ("KLAVIYO_QUEUE", "https://sqs.us-east-1.amazonaws.com/1/klaviyo".into()),
-                ],
-                false,
-            ),
-            (vec![("QUEUE_CONNECTION", "database".into())], false),
-        ];
-        for (envs, plain) in cases {
-            let app = Application::configure()
-                .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .with_providers(|providers| {
-                    providers.add(crate::KlaviyoServiceProvider);
-                })
-                .with_envs([("KLAVIYO_PRIVATE_API_KEY", "pk_sentinel-key".to_owned())])
-                .with_envs(envs.clone())
-                .create();
-            app.scope(async || {
-                let queue = laravel::queue::fake();
-                let klaviyo = app.resolve::<Klaviyo>().await;
-                klaviyo.send(Profile::new().email("a@example.test")).await.unwrap();
-                if plain {
-                    queue.assert_not_pushed::<SyncProfile>();
-                    queue
-                        .assert_pushed_where::<Deliver>(|job| matches!(job.job().stored.operation, Queued::Profile(_)));
-                } else {
-                    queue.assert_not_pushed::<Deliver>();
-                    queue.assert_pushed_times::<SyncProfile>(1);
-                }
-            })
-            .await;
-        }
-    }
-
-    fn debounce_id(profile: Profile) -> String {
-        SyncProfile {
-            stored: stored(profile),
-        }
-        .debounce_id()
-    }
-
     #[laravel::test(app = on_database)]
-    async fn the_debounce_id_is_a_keyed_hash_of_the_first_identifier(app: Application) {
-        let _ = app;
-        let id = debounce_id(Profile::new().email("Sentinel@Example.com"));
-        assert_eq!(id.len(), 64);
-        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        // One address in another case and with spaces is one profile.
-        assert_eq!(id, debounce_id(Profile::new().email(" sentinel@example.COM ")));
-        assert_ne!(id, debounce_id(Profile::new().email("other@example.com")));
-        // The first identifier, in the order ID, email, phone, external ID.
-        let full = Profile::new()
-            .id("01ID")
-            .email("a@example.test")
-            .phone_number("+16505550100")
-            .external_id("user-42");
-        assert_eq!(debounce_id(full), guard::keyed("id:01ID"));
-        let rest = Profile::new()
-            .email("a@example.test")
-            .phone_number("+16505550100")
-            .external_id("user-42");
-        assert_eq!(debounce_id(rest), guard::keyed("email:a@example.test"));
-        let rest = Profile::new().phone_number("+16505550100").external_id("user-42");
-        assert_eq!(debounce_id(rest), guard::keyed("phone:+16505550100"));
-        assert_eq!(
-            debounce_id(Profile::new().external_id("user-42")),
-            guard::keyed("external:user-42")
-        );
-        // Keyed: not the plain SHA-256 of the identity, which a list of addresses would reverse.
-        let plain: String = sha2::Sha256::digest(b"email:sentinel@example.com")
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert_ne!(id, plain);
-    }
-
-    #[laravel::test(app = on_database)]
-    async fn the_jobs_and_the_debounce_id_print_no_personal_data(app: Application) {
+    async fn the_jobs_print_no_personal_data(app: Application) {
         let _ = app;
         let profile = Profile::new()
             .email("Sentinel@Example.com")
             .phone_number("+16505550100")
             .first_name("Sentinelname")
             .property("note", "Sentinelnote");
-        let sync = SyncProfile {
-            stored: stored(profile.clone().reference("Sentinelreference")),
-        };
+        let import = deliver(profile.clone().reference("Sentinelreference"));
         let event = deliver(
             Event::new("Sentinelmetric", profile)
                 .unique_id("Sentinelunique")
@@ -592,7 +412,18 @@ mod tests {
                 .reference("Sentinelreference"),
         );
         let member = deliver(ListMembers::new("Sentinellist", Member::ProfileId("Sentinelid".into())));
-        let text = format!("{sync:?} {} {event:?} {member:?}", sync.debounce_id()).to_lowercase();
+        // The delivery events keep the reference on their public field, and `Debug` leaves it out.
+        let delivered = Delivered {
+            operation: OperationKind::Profile,
+            reference: Some("Sentinelreference".into()),
+            profile_id: None,
+        };
+        let failed = DeliveryFailed {
+            operation: OperationKind::Profile,
+            reference: Some("Sentinelreference".into()),
+            error: "fixed".into(),
+        };
+        let text = format!("{import:?} {event:?} {member:?} {delivered:?} {failed:?}").to_lowercase();
         for sentinel in [
             "sentinel@example.com",
             "+16505550100",
@@ -654,7 +485,7 @@ mod tests {
         );
         // Another job's text is not this job's window.
         assert_eq!(
-            failure_text("klaviyo.sync-profile", &expired),
+            failure_text("app.other", &expired),
             "the job failed with an error that is not the package's own"
         );
         // Any other text, such as a panic message with customer data, is not copied.

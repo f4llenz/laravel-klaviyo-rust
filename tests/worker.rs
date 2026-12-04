@@ -1,6 +1,6 @@
 //! A real database queue and worker on SQLite: stored payloads, releases for `Retry-After`, the
-//! endpoint holds, the error cap and the window, the import order, the debounce, list members, a
-//! push that fails, a payload the decoder refuses, and delivery listeners.
+//! endpoint holds, the error cap and the window, the import order, list members, a push that
+//! fails, a payload the decoder refuses, and delivery listeners.
 mod common;
 
 use std::sync::Mutex;
@@ -102,10 +102,6 @@ async fn send_stores_the_operation_and_makes_no_request(app: Application) {
         assert!(payload.contains("Sentinel@Example.com") && payload.contains("+16505550100"));
         assert!(!payload.contains("sentinel-key"));
     }
-    let profile: Value = serde_json::from_str(&payloads[1]).unwrap();
-    let debounce = profile["debounce_id"].as_str().unwrap();
-    assert!(debounce.len() == 64 && debounce.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    assert!(!debounce.to_lowercase().contains("sentinel"));
 }
 
 #[laravel::test(app = create)]
@@ -322,7 +318,7 @@ async fn a_retry_sends_the_same_unique_id_and_time(app: Application) {
 }
 
 #[laravel::test(app = create)]
-async fn an_import_that_outlives_the_debounce_is_not_sent_after_a_newer_one(app: Application) {
+async fn an_import_that_is_retried_is_not_sent_after_a_newer_one(app: Application) {
     app.freeze_time();
     let events = laravel::event::fake();
     let klaviyo = app.resolve::<Klaviyo>().await;
@@ -347,7 +343,7 @@ async fn an_import_that_outlives_the_debounce_is_not_sent_after_a_newer_one(app:
     app.travel(6.seconds());
     work(&app).await; // the newer import is accepted
     assert_eq!(steps(&http), [1, 1, 2]);
-    // No worker runs for six minutes, so the framework's debounce marker has ended.
+    // The older import's third attempt comes after the newer one was accepted.
     app.travel(6.minutes());
     work(&app).await;
     assert_eq!(steps(&http), [1, 1, 2]);
@@ -359,42 +355,6 @@ async fn an_import_that_outlives_the_debounce_is_not_sent_after_a_newer_one(app:
             && event.error == SUPERSEDED
     });
     events.assert_dispatched_where::<Delivered>(|event| event.reference.as_deref() == Some("second"));
-}
-
-#[laravel::test(app = create)]
-async fn an_import_that_ran_past_max_wait_is_not_sent_after_a_newer_one(app: Application) {
-    app.freeze_time();
-    let klaviyo = app.resolve::<Klaviyo>().await;
-    let http = client::fake()
-        .with(
-            "a.klaviyo.com/api/profile-import",
-            client::sequence().push(503).when_empty(imported()),
-        )
-        .prevent_stray_requests();
-    // A sync every four seconds. The one that passes `max_wait` runs at once, with no debounce ID.
-    let mut number = 0;
-    while http.sent().is_empty() {
-        number += 1;
-        klaviyo
-            .send(Profile::new().email("a@example.test").property("step", number))
-            .await
-            .unwrap();
-        work(&app).await;
-        app.travel(4.seconds());
-    }
-    // That one met a 503 and waits ten seconds. A newer sync is accepted first.
-    klaviyo
-        .send(Profile::new().email("a@example.test").property("step", number + 1))
-        .await
-        .unwrap();
-    app.travel(5.seconds());
-    work(&app).await;
-    app.travel(5.minutes());
-    work(&app).await;
-    // The stale import is never sent after the newer one.
-    let steps = steps(&http);
-    assert_eq!(steps, [json!(number), json!(number + 1)]);
-    assert_eq!(rows().await, (0, 0));
 }
 
 #[laravel::test(app = create)]
@@ -421,7 +381,7 @@ async fn an_email_only_import_is_not_sent_after_one_by_the_same_email_and_an_id(
     work(&app).await; // 503
     app.travel(11.seconds());
     work(&app).await; // 503 again
-    // A newer import names the person by the profile ID and the email: another debounce ID.
+    // A newer import names the person by the profile ID and the email.
     klaviyo
         .send(Profile::new().id("01ID").email("a@example.test").property("step", 2))
         .await
@@ -467,7 +427,7 @@ async fn a_queued_import_is_not_sent_after_a_newer_send_now(app: Application) {
 }
 
 #[laravel::test(app = create)]
-async fn ten_sends_of_one_profile_make_one_request(app: Application) {
+async fn ten_sends_of_one_profile_make_ten_requests(app: Application) {
     app.freeze_time();
     let events = laravel::event::fake();
     let klaviyo = app.resolve::<Klaviyo>().await;
@@ -485,39 +445,64 @@ async fn ten_sends_of_one_profile_make_one_request(app: Application) {
         .await
         .unwrap();
     assert_eq!(rows().await, (11, 0));
-    // Inside the five seconds nothing runs.
+    // No import is dropped or merged: each is sent, in the order of the calls.
     work(&app).await;
-    http.assert_nothing_sent();
-    app.travel(6.seconds());
-    work(&app).await;
-    assert_eq!(steps(&http), [10, 0]);
+    assert_eq!(steps(&http), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0]);
     assert_eq!(rows().await, (0, 0));
-    // The nine dropped imports have no delivery event: the newer one reports for the profile.
-    events.assert_dispatched_times::<Delivered>(2);
+    events.assert_dispatched_times::<Delivered>(11);
     events.assert_not_dispatched::<DeliveryFailed>();
 }
 
-#[laravel::test(app = create)]
-async fn a_profile_that_changes_all_the_time_is_sent_after_max_wait(app: Application) {
+fn with_a_second_database() -> Application {
+    on_sqlite()
+        .with_config(|config, _| {
+            config.database.add_connection(
+                "transaction-only",
+                laravel::config::database::ConnectionConfig::new("sqlite::memory:"),
+            );
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_second_database)]
+async fn a_push_held_until_a_commit_does_not_replace_a_newer_import(app: Application) {
+    // The older `send` runs in a transaction, so its push waits for the commit. The newer `send`
+    // pushes first. The newer import is the one sent.
     app.freeze_time();
     let klaviyo = app.resolve::<Klaviyo>().await;
     let http = client::fake()
         .with("a.klaviyo.com/api/profile-import", imported())
         .prevent_stray_requests();
-    // A send every four seconds: each replaces the one before it, until one passes `max_wait`.
-    let mut sent = Vec::new();
-    for step in 0..10 {
-        klaviyo
-            .send(Profile::new().email("a@example.test").property("step", step))
-            .await
-            .unwrap();
-        work(&app).await;
-        sent.push(http.sent().len());
-        app.travel(4.seconds());
-    }
-    // Nothing for the first 30 seconds; then the send that passes `max_wait` runs at once.
-    assert_eq!(sent[..8], [0; 8], "{sent:?}");
-    assert_eq!(sent[8], 1, "{sent:?}");
+    let (older_sent, older_sent_done) = tokio::sync::oneshot::channel();
+    let (newer_pushed, newer_pushed_done) = tokio::sync::oneshot::channel();
+    let database = db::connection("transaction-only").unwrap();
+    let (older, ()) = tokio::join!(
+        database.transaction(async |_| {
+            klaviyo
+                .send(Profile::new().email("person@example.test").property("step", 1))
+                .await
+                .unwrap();
+            older_sent.send(()).unwrap();
+            newer_pushed_done.await.unwrap();
+            Ok(())
+        }),
+        async {
+            older_sent_done.await.unwrap();
+            app.travel(1.seconds());
+            klaviyo
+                .send(Profile::new().email("person@example.test").property("step", 2))
+                .await
+                .unwrap();
+            assert_eq!(rows().await, (1, 0));
+            newer_pushed.send(()).unwrap();
+        },
+    );
+    older.unwrap();
+    assert_eq!(rows().await, (2, 0));
+    app.travel(6.seconds());
+    work(&app).await;
+    assert_eq!(steps(&http), [2]);
+    assert_eq!(rows().await, (0, 0));
 }
 
 #[laravel::test(app = create)]
@@ -640,6 +625,9 @@ async fn a_payload_that_does_not_fit_fails_with_a_fixed_message(app: Application
 
 static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The message of the panicking listener. No output of the worker may hold it.
+const LISTENER_PANIC: &str = "Listenerpanictext";
+
 fn with_stalling_and_panicking_listeners() -> Application {
     on_sqlite()
         .with_events(|events, _| {
@@ -649,7 +637,7 @@ fn with_stalling_and_panicking_listeners() -> Application {
             });
             events.listen(async |event: Listened<DeliveryFailed>| -> laravel::Result<()> {
                 SEEN.lock().unwrap().push(event.error.clone());
-                panic!("a listener that panics");
+                panic!("{LISTENER_PANIC}");
             });
         })
         .create()
@@ -685,4 +673,20 @@ async fn a_stalled_or_panicking_listener_changes_nothing(app: Application) {
     assert_eq!(SEEN.lock().unwrap().as_slice(), ["Klaviyo answered with HTTP 400"]);
     let text = capture.text();
     assert!(text.contains("klaviyo: a delivery listener panicked"), "{text}");
+}
+
+#[test]
+fn a_listener_panic_message_is_not_printed() {
+    // The test above again, in a process of its own whose output is not captured, as a worker's.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_stalled_or_panicking_listener_changes_nothing",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && text.contains("1 passed"), "{text}");
+    assert!(!text.contains(LISTENER_PANIC), "{text}");
 }

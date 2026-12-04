@@ -584,9 +584,13 @@ impl Operation {
         }
     }
 
-    /// Whether the request asks Klaviyo to record an SMS consent for a phone number.
+    /// Whether the request asks Klaviyo to record or revoke an SMS consent for a phone number.
     pub(crate) fn wants_sms(&self) -> bool {
-        matches!(self, Self::Subscribe(subscription) if subscription.sms_consent.is_some())
+        match self {
+            Self::Subscribe(subscription) => subscription.sms_consent.is_some(),
+            Self::Unsubscribe(unsubscription) => unsubscription.sms_consent.is_some(),
+            _ => false,
+        }
     }
 }
 
@@ -1031,10 +1035,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_subscription_with_an_sms_consent_wants_sms() {
+    fn only_a_consent_change_with_an_sms_consent_wants_sms() {
         assert!(Operation::from(Subscription::new().sms("+16505550100", SmsConsent::Marketing)).wants_sms());
         assert!(!Operation::from(subscription().email_address("a@example.test")).wants_sms());
-        assert!(!Operation::from(Unsubscription::new().sms("+16505550100", SmsConsent::Marketing)).wants_sms());
+        assert!(Operation::from(Unsubscription::new().sms("+16505550100", SmsConsent::Marketing)).wants_sms());
+        assert!(!Operation::from(Unsubscription::new().email("a@example.test", EmailConsent::Marketing)).wants_sms());
         assert!(!Operation::from(profile().phone_number("+16505550100")).wants_sms());
     }
 }

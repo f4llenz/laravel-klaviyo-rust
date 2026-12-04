@@ -4,13 +4,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use laravel::http::client::reqwest::{Method, Url};
 use laravel::http::client::{Client, Error as HttpError, reqwest};
 use laravel::prelude::*;
-use laravel::queue::{Job, PendingDispatch};
 use serde_json::Value;
 
 use crate::config::KlaviyoConfig;
 use crate::error::{ApiError, ApiErrorItem, Error, TransportError};
 use crate::guard;
-use crate::job::{Deliver, Stored, SyncProfile};
+use crate::job::{Deliver, Stored};
 use crate::operation::{IMPORT, LIST, Member, Operation, Queued};
 
 /// Sends operations to Klaviyo. Take it as `Inject<Klaviyo>`.
@@ -140,9 +139,14 @@ impl Klaviyo {
             sent_at: guard::send_time(),
             id: laravel::str::uuid7().to_string(),
         };
-        dispatch(stored, config.queue_connection.as_deref(), config.queue.as_deref())
-            .await
-            .map_err(|error| Error::Queue { error })
+        let mut pending = Deliver { stored }.dispatch();
+        if let Some(connection) = config.queue_connection.as_deref() {
+            pending = pending.on_connection(connection);
+        }
+        if let Some(queue) = config.queue.as_deref() {
+            pending = pending.on_queue(queue);
+        }
+        pending.await.map(|_| ()).map_err(|error| Error::Queue { error })
     }
 
     /// Validates the operation and sends it in this call. It takes every operation, a consent
@@ -454,51 +458,4 @@ pub(crate) fn import_guards(operation: &Operation, receipt: &Receipt) -> Vec<Str
         }
     }
     guards
-}
-
-/// Whether the connection's driver refuses a delayed push to the queue, so the debounced job, which
-/// is pushed with a delay, cannot go there: SQS takes no delay on a FIFO queue. The name is the one
-/// the driver builds: a queue URL as it is, any other queue with the connection's suffix, which the
-/// driver puts before a `.fifo` ending.
-fn refuses_delay(connection: Option<&str>, queue: Option<&str>) -> bool {
-    use laravel::config::queue::ConnectionConfig;
-    let config = laravel::config();
-    let sqs = match config
-        .queue
-        .connections
-        .get(connection.unwrap_or(&config.queue.default))
-    {
-        Some(ConnectionConfig::Sqs(sqs)) => sqs,
-        Some(ConnectionConfig::Cloud(cloud)) => &cloud.connection,
-        _ => return false,
-    };
-    let queue = queue.unwrap_or(&sqs.queue);
-    let is_url = queue.starts_with("https://") || queue.starts_with("http://");
-    queue.ends_with(".fifo") || (!is_url && sqs.suffix.ends_with(".fifo"))
-}
-
-/// Queues one operation: a profile on the debounced job where the queue can delay a push, every
-/// other operation on the plain one.
-async fn dispatch(stored: Stored, connection: Option<&str>, queue: Option<&str>) -> laravel::Result<()> {
-    match stored.operation {
-        Queued::Profile(_) if !refuses_delay(connection, queue) => {
-            push(SyncProfile { stored }.dispatch(), connection, queue).await
-        }
-        _ => push(Deliver { stored }.dispatch(), connection, queue).await,
-    }
-}
-
-/// Pushes the job on the connection and the queue the settings name.
-async fn push<J: Job>(
-    mut pending: PendingDispatch<J>,
-    connection: Option<&str>,
-    queue: Option<&str>,
-) -> laravel::Result<()> {
-    if let Some(connection) = connection {
-        pending = pending.on_connection(connection);
-    }
-    if let Some(queue) = queue {
-        pending = pending.on_queue(queue);
-    }
-    pending.await.map(|_| ())
 }

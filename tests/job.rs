@@ -166,8 +166,8 @@ async fn a_failing_or_panicking_listener_changes_nothing(app: Application) {
 
 #[laravel::test(app = with_a_recording_listener)]
 async fn sends_of_one_profile_are_all_made_in_the_order_of_the_calls(app: Application) {
-    // `sync` does not debounce. The clock stands still, so the calls read one millisecond, and
-    // each import is still sent, the later call last.
+    // The clock stands still, so the calls read one millisecond, and each import is still sent,
+    // the later call last.
     app.freeze_time();
     let klaviyo = app.resolve::<Klaviyo>().await;
     let http = client::fake()

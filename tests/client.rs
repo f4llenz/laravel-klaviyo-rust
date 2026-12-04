@@ -332,6 +332,12 @@ async fn accepted_answers_and_the_ignored_phone_number(app: Application) {
             "{error:?}"
         );
     }
+    // A revocation of an SMS consent: the number was ignored, so the consent was not revoked.
+    let error = klaviyo
+        .send_now(Unsubscription::new().sms("+16505550100", SmsConsent::Marketing))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::PhoneIgnored), "{error:?}");
     // Without an SMS consent the header changes nothing.
     klaviyo
         .send_now(
@@ -339,10 +345,6 @@ async fn accepted_answers_and_the_ignored_phone_number(app: Application) {
                 .email("ann@example.test", EmailConsent::Marketing)
                 .email_address("ann@example.test"),
         )
-        .await
-        .unwrap();
-    klaviyo
-        .send_now(Unsubscription::new().sms("+16505550100", SmsConsent::Marketing))
         .await
         .unwrap();
     klaviyo

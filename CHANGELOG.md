@@ -8,3 +8,7 @@ All notable changes will be documented here.
   and `Unsubscription`; `Klaviyo` with `send` (queued, with retries, rate-limit waits and a check
   that a newer profile import wins) and `send_now`; the `Delivered` and `DeliveryFailed` delivery
   events; `Klaviyo::fake()` for tests; and the `klaviyo:check` command.
+- Profile imports are not debounced: ten sends of one profile make ten requests. The queue's
+  debounce keeps the job pushed last, which can be the older import when a dispatch waits for a
+  transaction's commit. The newest `send` wins through the import stamp, with the limits the README
+  lists.

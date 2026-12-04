@@ -2,9 +2,10 @@
 
 Send profiles, events, list members and consent changes to the Klaviyo API from a
 [Laravel Rust](https://laravel.com/rust) application. The package queues profiles, events and list
-members. Its jobs retry transient errors and wait out Klaviyo's rate limits. A newer profile import
-is never overwritten by an older one. A consent change is sent in the call, from a job of your own
-that reads the current consent. A fake service makes your tests simple.
+members. Its jobs retry transient errors and wait out Klaviyo's rate limits. An older profile
+import is not sent after a newer one was accepted, within the [limits](#a-newer-import-wins). A
+consent change is sent in the call, from a job of your own that reads the current consent. A fake
+service makes your tests simple.
 
 This is a v0 release, and so is Laravel Rust: the API can change before v1.0.
 
@@ -48,10 +49,11 @@ environments need no extra settings.
 
 Give the key these scopes:
 
-- `profiles:write` for profiles, and for list members named by an identifier;
+- `profiles:write` for profiles;
 - `events:write` for events;
-- `lists:write` for list members;
-- `subscriptions:write` for consent changes;
+- `lists:write` and `profiles:write` for list members;
+- `lists:write`, `profiles:write` and `subscriptions:write` for consent changes, also without a
+  list;
 - `accounts:read` for `klaviyo:check`.
 
 A key without a write scope fails every operation of that kind with HTTP 403.
@@ -116,10 +118,11 @@ pub async fn sync_user(klaviyo: &Klaviyo, user: &User) {
 `send` checks the operation, queues one job and returns. The job sends the profile to
 `POST /api/profile-import`, which creates or updates it.
 
-**Send the whole profile each time.** Imports of one profile that wait together are sent as one:
-the latest. A call that sets only `last_name` replaces a waiting call that set `first_name`, and
-the first call is never sent. Each `send(profile)` must carry every attribute your application
-manages for that profile.
+**Send the whole profile each time.** Each `send` makes its own request. An import that still
+waits when a newer import of the same profile is accepted is not sent (see
+[A newer import wins](#a-newer-import-wins)). A call that sets only `last_name` can so drop a
+waiting call that set `first_name`. Each `send(profile)` must carry every attribute your
+application manages for that profile.
 
 The rules:
 
@@ -171,8 +174,8 @@ The rules:
   metric and `unique_id`. When one fact can be sent twice, derive the ID from your record, as
   `order-17-placed` above. Two `Event::new` calls with the generated ID are two events in Klaviyo.
 - Put the profile attributes the event needs on the event's own profile. A queued profile import
-  waits five seconds, and an event does not. Klaviyo creates or updates the profile from the
-  event, and a flow that the event starts can run before the import.
+  and an event are two jobs with no order between them. Klaviyo creates or updates the profile
+  from the event, and a flow that the event starts can run before the import.
 - The event's profile has no `reference`. The event has its own.
 - `time` is the moment you call `send`, unless you set it with `.time(unix_seconds)`. It must be
   after 1990 and at most one year ahead.
@@ -322,8 +325,11 @@ async fn consent_changed(user_id: i64) -> laravel::Result<()> {
 How it works:
 
 - **Order.** Every attempt reads the record. A grant that meets a 503 and comes back after the
-  person revoked sends the revocation. Two jobs for one user send the same current state, so their
-  order does not matter.
+  person revoked sends the revocation. This fixes stale retries only. Two jobs for one user that
+  run at the same time can still cross: one reads the grant, the other reads the revocation and
+  sends it, and then the first sends the grant. When the order matters, run the jobs of one record
+  one at a time, for example with a cache lock held around the read and `send_now`. Klaviyo also
+  processes an accepted request (202) later, on its own.
 - **No contact data in the queue.** The `jobs` and `failed_jobs` rows hold only the user ID. A
   `queue:retry` of an old failed row sends the consent of the day it runs.
 - **`retry_for` with `max_errors`, not `tries`.** A release counts as a try. With `tries`, a few
@@ -331,8 +337,8 @@ How it works:
 - **`RateLimited` comes before `is_transient()`.** A 429 is transient, but it must not count as an
   error. `retry_after` is `None` when Klaviyo sent no number of seconds. The job then waits 10
   seconds, as the package's own jobs do.
-- **`PhoneIgnored` fails the job.** Klaviyo recorded the email consent of the request and ignored
-  the phone number. A retry would change nothing. Fix the number, then send the SMS consent again.
+- **`PhoneIgnored` fails the job.** Klaviyo recorded the email part of the request and ignored the
+  phone number. A retry would change nothing. Fix the number, then send the SMS consent again.
 - **Store first, then dispatch.** Inside a database transaction, the framework holds the dispatch
   until the commit.
 - **`send_now` reads no rate-limit hold of the package.** The 429 itself tells the job how long
@@ -387,20 +393,21 @@ If your application stores national numbers, convert them first, for example wit
 
 ## Queue and retries
 
-Deferred delivery, the debounce and retries need an asynchronous queue connection, such as
-`database` or `redis`, and a running worker (`laravel queue:work`). On the `sync` connection, the
-default in tests, each job runs once inside `send`. It has no debounce, no retry and no rate-limit
-wait. Its error comes back as `Error::Queue`, and `DeliveryFailed` is dispatched.
+Deferred delivery and retries need an asynchronous queue connection, such as `database` or
+`redis`, and a running worker (`laravel queue:work`). On the `sync` connection, the default in
+tests, each job runs once inside `send`. It has no retry and no rate-limit wait. Its error comes back as `Error::Queue`, and `DeliveryFailed` is dispatched.
 
 **Use a shared cache store with locks.** The default cache store must be one that the web
-processes and the workers share, such as `database` or `redis`. The package keeps three things
-there: the debounce marker of profile imports, the rate-limit holds and the import stamps. With a
-store per process each of them works per process only. No operation is lost.
+processes and the workers share, such as `database` or `redis`. The package keeps two things
+there: the rate-limit holds and the import stamps. With a store per process each of them works
+per process only. No operation is lost.
 
 **The window.** Each job has 24 hours (`retry_for`) and three errors (`max_errors`):
 
-- A transient error is retried after 10 seconds and then after 1 minute. The third error fails the
-  job. Transient errors are a failed connection, a timeout, HTTP 408, 429 and 5xx, and a list
+- A transient error is retried after a backoff of 10 seconds, 1 minute or 5 minutes. The delay is
+  chosen by the job's attempt number, and a rate-limit release is an attempt. So a release keeps
+  the error allowance but moves the next error to the longer delay: after two releases, the first
+  error waits 5 minutes. The third error fails the job. Transient errors are a failed connection, a timeout, HTTP 408, 429 and 5xx, and a list
   member's import without a readable profile ID.
 - Every other error fails the job at once, for example HTTP 400, 401, 403 and 409.
 - A rate-limit wait is a release, not an error. It does not count toward the three errors.
@@ -470,9 +477,10 @@ The limits:
   order with an import.
 - It has nothing to do with consent. The package queues no consent change.
 
-The debounce only saves requests. Imports of one profile that arrive within five seconds of each
-other are sent as one, with the latest data. When imports keep arriving for 30 seconds, the next
-one runs at once.
+The package does not debounce. Ten `send` calls for one profile make ten requests, and each
+counts against the import limit (75/s, 750/m). The queue's own debounce keeps the job pushed last,
+which is not always the newest `send`: a dispatch inside a database transaction waits for the
+commit.
 
 ### SQS
 
@@ -488,10 +496,7 @@ job behind it, your application's other jobs included. Give this package a queue
 is not FIFO. Set `KLAVIYO_QUEUE`, and `KLAVIYO_QUEUE_CONNECTION` when the default connection has
 FIFO queues only.
 
-On a FIFO queue the package still works and loses nothing. SQS refuses a delayed push to a FIFO
-queue, so profile imports go there without the debounce. A custom queue driver that refuses a
-delayed push makes `send(profile)` return `Error::Queue`. Give such a connection a queue that takes
-delays.
+On a FIFO queue the package still works and loses nothing.
 
 ## Delivery events
 
@@ -520,14 +525,12 @@ Application::configure().with_events(|events, _| {
 
 `reference` is the value you set with `.reference(..)` on a profile, an event or a list member. Use
 an opaque key without personal data, such as `user-42`. The package never sends it to Klaviyo, and
-never prints or logs it. It reaches only these two events. A consent change has no reference and
+never prints or logs it: `Debug` of the operations and of these two events leaves it out. It is
+stored with the queued operation, and it reaches only these two events. A consent change has no reference and
 no delivery event: `send_now` returns the result to you.
 
-Two outcomes have no event:
-
-- A stored payload that does not fit the package's types. The job fails with a fixed message.
-- A profile import that the debounce dropped for a newer one. The newer import reports for the
-  profile.
+A stored payload that does not fit the package's types has no event. The job fails with a fixed
+message.
 
 A listener cannot change how the job ends. If it returns an error, panics or takes longer than five
 seconds, the job logs a warning and continues. `Delivered` can come twice for one operation when a
@@ -546,7 +549,7 @@ worker stops after the request and before the job is deleted.
 | `RateLimited { retry_after }` | HTTP 429, with `Retry-After` in seconds when Klaviyo sent a number. | yes |
 | `Transport(kind)` | No usable response: `Connect`, `Timeout` or `Other`. | `Connect` and `Timeout` |
 | `Unconfirmed { status }` | A list member's import answered without a readable profile ID. | yes |
-| `PhoneIgnored` | Klaviyo accepted a subscribe and ignored its phone number. | no |
+| `PhoneIgnored` | Klaviyo accepted a subscribe or an unsubscribe with an SMS consent and ignored its phone number. | no |
 | `Queue { error }` | The dispatch failed, or the job failed inside `send` on `sync`. | no |
 
 `Error::is_transient` tells you whether another attempt can help.
@@ -577,7 +580,8 @@ keep these values unhashed, for a profile, an event and a list member:
 - the email address, the phone number and the external ID;
 - the names, the organization, the title, the locale and the image URL;
 - the location, with the IP address;
-- every custom property and every event property.
+- every custom property and every event property;
+- the `reference` you set.
 
 The private key is never stored. No consent value, consent time, date of birth or `custom_source`
 is stored by the package, because it queues no consent change. A job is deleted when it succeeds.
@@ -717,12 +721,9 @@ changelog for the five endpoints above.
 
 ## `APP_KEY` rotation and the import stamps
 
-The debounce ID and the import stamp keys are keyed hashes under `APP_KEY`. When `APP_KEY` changes,
-those keys change too:
-
-- Imports that wait are not coalesced with new ones.
-- Stamps written before the change are not found. For up to 25 hours, an older import that still
-  waits can be sent after a newer one that was accepted before the change.
+The import stamp keys are keyed hashes under `APP_KEY`. When `APP_KEY` changes, those keys change
+too. Stamps written before the change are not found. For up to 25 hours, an older import that still
+waits can be sent after a newer one that was accepted before the change.
 
 No operation is lost, and no consent depends on the stamps. Let waiting imports drain before a
 rotation, or send the profiles again after it. Keys in `APP_PREVIOUS_KEYS` are not read. Without an
@@ -756,7 +757,7 @@ Compared with Klaviyo's PHP SDK (`klaviyo/api`) and the Laravel packages
 | `broken-titan/laravel-klaviyo-channel` is a notification channel over the legacy `track` and `identify` calls. | Operations on the current API with the private key; no notification channel. |
 | None of them has a test double. | `Klaviyo::fake()` with assertions. |
 | None of them checks a phone number or names a consent type. | An E.164 check, and `EmailConsent` and `SmsConsent`. |
-| None of them orders a grant and a revocation, or two updates of one profile. | No consent change waits in the package's queue, and a newer profile import wins. |
+| None of them orders a grant and a revocation, or two updates of one profile. | No consent change waits in the package's queue, and an older profile import is not sent after a newer one, within the limits above. |
 
 ## Changelog
 
