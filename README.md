@@ -4,23 +4,47 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/f4llenz/laravel-klaviyo-rust/ci.yml?branch=main&label=tests&style=flat-square)](https://github.com/f4llenz/laravel-klaviyo-rust/actions/workflows/ci.yml)
 [![Documentation](https://docs.rs/laravel-klaviyo-rust/badge.svg)](https://docs.rs/laravel-klaviyo-rust)
 
-Send profiles, events, list members and consent changes to the Klaviyo API from a
-[Laravel Rust](https://laravel.com/rust) application. The package queues profiles, events and list
-members. Its jobs retry transient errors and wait out Klaviyo's rate limits. An older profile
-import is not sent after a newer one was accepted, within the [limits](#a-newer-import-wins). A
-consent change is sent in the call, from a job of your own that reads the current consent. A fake
-service makes your tests simple.
+Send profiles, events, list members and consent changes to [Klaviyo](https://www.klaviyo.com)
+from a [Laravel Rust](https://laravel.com/rust) application. Profiles, events and list members go
+through the queue, with retries that wait out Klaviyo's rate limits. Consent changes are sent in the
+call. A fake service makes your tests simple.
 
-This is a v0 release, and so is Laravel Rust: the API can change before v1.0.
+This is a v0 release, and so is Laravel Rust: the API can change before v1.0. For Laravel Go, see
+[laravel-klaviyo-go](https://github.com/f4llenz/laravel-klaviyo-go). That package also queues
+consent changes, and has an optional debounce.
+
+An order, queued:
+
+```rust
+use laravel_klaviyo::{Error, Event, Klaviyo, Profile};
+
+pub async fn order_placed(klaviyo: &Klaviyo, email: &str, order_id: u64, total: f64) -> Result<(), Error> {
+    let event = Event::new("Placed Order", Profile::new().email(email))
+        .unique_id(format!("order-{order_id}-placed")) // Klaviyo drops a repeat of this ID
+        .value(total, "USD");
+    klaviyo.send(event).await
+}
+```
+
+A newsletter box the visitor ticked, sent in the request:
+
+```rust
+use laravel_klaviyo::{EmailConsent, Error, Klaviyo, Subscription};
+
+pub async fn newsletter_opt_in(klaviyo: &Klaviyo, email: &str) -> Result<(), Error> {
+    let consent = Subscription::new().email(email, EmailConsent::Marketing).list("Y6nRLr");
+    klaviyo.send_now(consent).await?;
+    Ok(())
+}
+```
 
 [Installation](#installation) · [Settings](#settings) · [Sending a profile](#sending-a-profile) ·
 [Tracking an event](#tracking-an-event) · [Adding a list member](#adding-a-list-member) ·
 [Consent](#consent) · [Phone numbers](#phone-numbers) · [Queue and retries](#queue-and-retries) ·
 [Delivery events](#delivery-events) · [Errors](#errors) · [Stored data](#what-the-queue-and-the-cache-keep) ·
 [Your own profile job](#a-profile-job-of-your-own) · [Backfills](#backfills) ·
-[The check command](#the-check-command) · [Testing](#testing) · [The API revision](#the-api-revision) ·
-[Key rotation](#app_key-rotation-and-the-import-stamps) · [Changing the account](#changing-the-account) ·
-[Differences from the PHP packages](#differences-from-the-php-packages)
+[The check command](#the-check-command) · [Testing](#testing) ·
+[Differences from the PHP packages](#differences-from-the-php-packages) · [Operations](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md)
 
 ## Installation
 
@@ -68,7 +92,7 @@ A key without a write scope fails every operation of that kind with HTTP 403.
 | --- | --- | --- |
 | `KLAVIYO_PRIVATE_API_KEY` | not set | The private API key. Klaviyo's private keys start with `pk_`. The application logs a warning at boot when the key does not. |
 | `KLAVIYO_ENABLED` | not set | Not set: the package is on when the key is set. `true` without a key stops the application at boot. `false` turns the package off. |
-| `KLAVIYO_REVISION` | `2026-10-15` | The API revision, in the form `YYYY-MM-DD` with an optional `.suffix`. See [The API revision](#the-api-revision). |
+| `KLAVIYO_REVISION` | `2026-10-15` | The API revision, in the form `YYYY-MM-DD` with an optional `.suffix`. See [The API revision](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#the-api-revision). |
 | `KLAVIYO_BASE_URL` | `https://a.klaviyo.com` | The API origin. Only `https`, or `http` on `localhost` or a loopback address. No path, query, fragment or user name. |
 | `KLAVIYO_QUEUE_CONNECTION` | not set | The queue connection for the package's jobs. Not set: the application's default. |
 | `KLAVIYO_QUEUE` | not set | The queue for the package's jobs. Not set: the connection's default. |
@@ -124,7 +148,7 @@ pub async fn sync_user(klaviyo: &Klaviyo, user: &User) {
 
 **Send the whole profile each time.** Each `send` queues its own job. An import that still
 waits when a newer import of the same profile is accepted is not sent (see
-[A newer import wins](#a-newer-import-wins)). A call that sets only `last_name` can so drop a
+[A newer import wins](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#a-newer-import-wins)). A call that sets only `last_name` can so drop a
 waiting call that set `first_name`. Each `send(profile)` must carry every attribute your
 application manages for that profile.
 
@@ -445,80 +469,15 @@ endpoints this package calls:
 | `POST /api/profile-subscription-bulk-delete-jobs` | 75/s | 750/m |
 | `GET /api/accounts` (`klaviyo:check`) | 1/s | 15/m |
 
-The package holds none of these numbers in its code. It reacts to the 429 and its `Retry-After`
-header, so it follows whatever limit Klaviyo applies. This includes a limit that another
-integration of the same account uses up.
+On a 429 the job sets a hold on that endpoint and releases itself for Klaviyo's `Retry-After`
+(10 seconds without it). The endpoint's other queued jobs wait out the hold without a request. A
+wait of 24 hours or more fails the job, and on the `sync` connection the 429 comes back as an
+error. `send_now` returns `Error::RateLimited { retry_after }`, and you decide. See
+[Rate-limit holds](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#rate-limit-holds).
 
-On HTTP 429 the job does this:
-
-1. It writes a "not before" time for that endpoint to the cache. Until then, the endpoint's other
-   jobs wait without a request. A later time that is already stored stays.
-2. It releases itself for the seconds of `Retry-After`, plus 0 to 4 seconds, counted from the
-   response. The wait is never shorter than Klaviyo asked. Without the header the wait is 10
-   seconds.
-3. A wait of 24 hours or more fails the job at once, because no retry can come inside its window.
-   The hold of step 1 is still written.
-
-A shorter wait that ends after the window releases the job for the whole wait. When the job comes
-back, the worker fails it, and `DeliveryFailed` says "the retry window ended before Klaviyo
-accepted the operation". No request goes early.
-
-A hold on one endpoint does not hold another endpoint's jobs. `send_now` neither reads nor writes
-the holds: it returns `Error::RateLimited { retry_after }`, and you decide.
-
-### A newer import wins
-
-Each queued profile import carries a stamp: the wall-clock millisecond `send` took it, a random ID
-of the process, the import's place among that process's imports, and an ID of its own. Other
-operations carry no stamp. After Klaviyo accepts an import, the package writes its stamp to the
-cache, for 25 hours. It writes it under every identifier of the profile and under the profile ID
-that Klaviyo returned. Before every attempt, the job reads these entries. When an entry of one of
-its identifiers is newer, the import is not sent. An entry is newer when its millisecond is later,
-or, in the same millisecond, when the same process took it later. Of two processes' imports in one
-millisecond, the one accepted first stays and the other is not sent. The job deletes itself and
-dispatches `DeliveryFailed` with "a newer change for the same profile was already sent".
-
-`send_now(profile)` writes the entry too. A queued import from before the call is then not sent
-after it.
-
-The limits:
-
-- It needs the shared cache store described above.
-- It follows the clocks of the processes that call `send`. An import taken on a clock that is
-  behind, or that stepped back, counts as older.
-- Two imports in flight at the same moment can still cross. Klaviyo keeps the one it processed
-  last. The check and the entry take no lock, so with more than one worker a quick burst of sends
-  for one profile can run at the same time and cross. This is the common case for bursts, not a
-  rare one.
-- An entry lives 25 hours. A failed import that you retry later than that is sent as it was
-  stored. Do not retry old failed imports: send the profile again.
-- Two imports that share no identifier are not compared, for example one by email alone and one by
-  phone alone. An accepted import that carries both identifiers links them.
-- It orders profile imports only. An event also sets the attributes of its profile, and has no
-  order with an import.
-- It has nothing to do with consent. The package queues no consent change.
-
-The package does not debounce. Ten `send` calls for one profile queue ten jobs and can make ten
-requests, each counted against the import limit (75/s, 750/m). A job whose import is older than
-an accepted one stops before its request. The queue's own debounce keeps the job pushed last,
-which is not always the newest `send`: a dispatch inside a database transaction waits for the
-commit.
-
-### SQS
-
-- SQS hides a released message for at most 12 hours. A longer wait comes back early, finds the
-  hold and releases itself again without a request.
-- The queue's message retention can end a job before its 24 hours. Set the retention above a day.
-- An SQS message holds at most 1 MiB, unless you turn on the driver's overflow store.
-
-**FIFO queues: a release holds the whole queue.** The package dispatches with no message group, so
-every job of a FIFO queue is in one group. A released or retried job keeps its place at the front
-of the group. One rate-limit wait of two hours, or one backoff of five minutes, then stops every
-job behind it, your application's other jobs included. Give this package a queue of its own that
-is not FIFO. Set `KLAVIYO_QUEUE`, and `KLAVIYO_QUEUE_CONNECTION` when the default connection has
-FIFO queues only.
-
-On a FIFO queue the package still works and loses nothing.
+Profile imports are not debounced. An older import is not sent after a newer one was accepted,
+within limits. See [A newer import wins](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#a-newer-import-wins). On SQS, see
+[SQS](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#sqs).
 
 ## Delivery events
 
@@ -576,19 +535,9 @@ worker stops after the request and before the job is deleted.
 
 `Error::is_transient` tells you whether another attempt can help.
 
-What the text leaves out. No `Display` or `Debug` of an error, no log line of the package and no
-`DeliveryFailed` holds the key, a value of the operation, or Klaviyo's `title` and `detail`.
-Klaviyo's `detail` can repeat request data.
-
-- `ApiError` prints the status and, for each entry, its code and its `source.pointer`. For example:
-  `HTTP 400 [invalid at /data/attributes/phone_number]`.
-- A code is printed only when it is one of the package's known codes. A pointer is printed only
-  when it is made of the package's own field names. Anything else prints as `other`.
-- The raw values stay on the public fields of `ApiErrorItem`: `code`, `title`, `detail`, `pointer`,
-  `parameter` and `duplicate_profile_id`. Read them with care.
-- `Queue` prints "the operation could not be queued". On `sync` it prints the package's own error
-  instead. Get that error with `error.downcast_ref::<laravel_klaviyo::Error>()`.
-- `Debug` of `Error` prints `Error(` and the same text as `Display`.
+No text of an error holds the key, a value of the operation, or Klaviyo's `title` and `detail`.
+The raw values stay on the public fields of `ApiErrorItem`. See
+[Error text](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#error-text).
 
 A 409 on an import means that the phone number belongs to another profile.
 `ApiErrorItem::duplicate_profile_id` holds that profile's ID when Klaviyo sends it. The package
@@ -596,33 +545,10 @@ does not retry without the number: your application decides which identifier win
 
 ## What the queue and the cache keep
 
-A queued job holds its operation. The `jobs` table, and the `failed_jobs` table after a job fails,
-keep these values unhashed, for a profile, an event and a list member:
-
-- the email address, the phone number and the external ID;
-- the names, the organization, the title, the locale and the image URL;
-- the location, with the IP address;
-- every custom property and every event property;
-- the `reference` you set.
-
-The private key is never stored. No consent value, consent time, date of birth or `custom_source`
-is stored by the package, because it queues no consent change. A job is deleted when it succeeds.
-A failed job stays in `failed_jobs` until you flush it. Schedule `queue:flush` in
-`src/console/mod.rs`:
-
-```rust,no_run
-use laravel::schedule::{self, Schedule};
-
-#[schedule::tasks]
-fn schedule(schedule: &mut Schedule) {
-    schedule.command("queue:flush --hours=168").daily();
-}
-# fn main() {}
-```
-
-The cache keeps no identifier in the clear. Keys that name a person hold an HMAC-SHA256 of the
-identifier, keyed with `APP_KEY`, or with the private API key when the application has no
-`APP_KEY`. The values are times and operation IDs. The rate-limit holds name the endpoint.
+A queued job keeps its operation unhashed in the `jobs` table, and in `failed_jobs` after it
+fails: contact data, names, location, properties and your `reference`. The key and consent values
+are never stored, and the cache keeps no profile identifier in the clear. See
+[Stored data](https://github.com/f4llenz/laravel-klaviyo-rust/blob/main/docs/operations.md#stored-data), and flush failed jobs on a schedule.
 
 ## A profile job of your own
 
@@ -731,35 +657,6 @@ async fn a_rate_limited_list_add(app: Application) {
 The test application needs `KLAVIYO_PRIVATE_API_KEY` set, for example with `with_envs`. No test
 should call the live Klaviyo API.
 
-## The API revision
-
-Every request sends the `revision` header, `2026-10-15` by default. The request bodies follow that
-revision. Klaviyo supports a revision for two years. After that it serves the request as the next
-revision ("fall-forward"), and a removed endpoint answers 410.
-
-The package builds its request bodies for its default revision. Prefer a package update that
-raises the default. To raise the revision yourself, set `KLAVIYO_REVISION`. First read Klaviyo's
-changelog for the five endpoints above.
-
-## `APP_KEY` rotation and the import stamps
-
-The import stamp keys are keyed hashes under `APP_KEY`. When `APP_KEY` changes, those keys change
-too. Stamps written before the change are not found. For up to 25 hours, an older import that still
-waits can be sent after a newer one that was accepted before the change.
-
-No operation is lost, and no consent depends on the stamps. Let waiting imports drain before a
-rotation, or send the profiles again after it. Keys in `APP_PREVIOUS_KEYS` are not read. Without an
-`APP_KEY`, the private API key is the secret, and the same applies when it changes.
-
-## Changing the account
-
-The private key is the only account identity. A queued job does not know which account it was
-queued for. Jobs that wait run with the key in use when they run.
-
-Before you point the key at another Klaviyo account, drain or clear the queue, and clear
-`failed_jobs`. Otherwise those jobs send their data to the new account. After the change, run
-`klaviyo:check`: it prints the account ID of the key in use.
-
 ## Differences from the PHP packages
 
 Compared with Klaviyo's PHP SDK (`klaviyo/api`) and the Laravel packages
@@ -779,7 +676,7 @@ Compared with Klaviyo's PHP SDK (`klaviyo/api`) and the Laravel packages
 | `broken-titan/laravel-klaviyo-channel` is a notification channel over the legacy `track` and `identify` calls. | Operations on the current API with the private key; no notification channel. |
 | None of them has a test double. | `Klaviyo::fake()` with assertions. |
 | None of them checks a phone number or names a consent type. | An E.164 check, and `EmailConsent` and `SmsConsent`. |
-| None of them orders a grant and a revocation, or two updates of one profile. | No consent change waits in the package's queue, and an older profile import is not sent after a newer one, within the limits above. |
+| None of them orders a grant and a revocation, or two updates of one profile. | No consent change waits in the package's queue, and an older profile import is not sent after a newer one, within limits. |
 
 ## Contributing
 

@@ -2,6 +2,12 @@
 
 All notable changes will be documented here.
 
+## 0.1.2 - 2026-12-04
+
+- Documentation only. The README starts with two short examples and links the Go package.
+  Operator details (stored data, rate-limit holds, the import stamps, SQS, error text, the API
+  revision, `APP_KEY` rotation, changing the account) move to `docs/operations.md`.
+
 ## 0.1.1 - 2026-12-04
 
 - Requires `laravel-rust` 0.2.0 (was 0.1.6). An application on `laravel-rust` 0.2 can now use
