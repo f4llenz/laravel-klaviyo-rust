@@ -1,4 +1,4 @@
-//! The keyed hash, the send time, and the import stamps.
+//! The keyed hash, the send time, the import stamps and the rate-limit "not before" entries.
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -11,6 +11,9 @@ use crate::config::KlaviyoConfig;
 
 /// How long an import stamp is kept, in milliseconds: 25 hours, one more than the jobs' window.
 const STAMP_LIFETIME_MS: i64 = 25 * 3_600_000;
+
+/// The longest hold that is published, in seconds: 365 days. It keeps the arithmetic in range.
+pub(crate) const LONGEST_HOLD: i64 = 365 * 86_400;
 
 /// The framework's error text for a cache store that has no locks.
 const NO_LOCKS: &str = "this cache store doesn't support locks";
@@ -97,6 +100,11 @@ where
     kept
 }
 
+/// Unix milliseconds.
+fn now_ms() -> i64 {
+    laravel::now().timestamp().as_millisecond()
+}
+
 /// The cache key of an import stamp.
 fn stamp_key(guard: &str) -> String {
     format!("klaviyo:latest:{}", keyed(guard))
@@ -112,6 +120,53 @@ pub(crate) async fn write_stamp(guards: &[String], stamp: &Stamp) {
         })
         .await;
     }
+}
+
+/// Whether another import of the same profile that is not older was accepted: one with a later
+/// time, or one with the same time and another ID. A missing entry, the import's own entry and a
+/// cache error all mean "send".
+pub(crate) async fn superseded(guards: &[String], stamp: &Stamp) -> bool {
+    for guard in guards {
+        match laravel::cache::get::<Stamp>(&stamp_key(guard)).await {
+            Ok(Some((at, id))) if at > stamp.0 || (at == stamp.0 && id != stamp.1) => return true,
+            Ok(_) => {}
+            Err(_) => tracing::warn!("klaviyo: a cache entry could not be read"),
+        }
+    }
+    false
+}
+
+/// The cache key of an endpoint's "not before" entry.
+fn hold_key(endpoint: &str) -> String {
+    format!("klaviyo:not-before:{endpoint}")
+}
+
+/// The milliseconds a request to one of `endpoints` must still wait: the longest hold that ends in
+/// the future, or `None`.
+pub(crate) async fn wait_ms(endpoints: &[&str]) -> Option<i64> {
+    let now = now_ms();
+    let mut longest = None;
+    for endpoint in endpoints {
+        match laravel::cache::get::<i64>(&hold_key(endpoint)).await {
+            Ok(Some(until)) if until > now => longest = longest.max(Some(until - now)),
+            Ok(_) => {}
+            Err(_) => tracing::warn!("klaviyo: a cache entry could not be read"),
+        }
+    }
+    longest
+}
+
+/// Publishes that `endpoint` takes no request for `seconds` from now, at least 1 and at most
+/// [`LONGEST_HOLD`]. A later "not before" that is already stored stays.
+pub(crate) async fn hold(endpoint: &str, seconds: i64) {
+    let lifetime_ms = seconds.clamp(1, LONGEST_HOLD) * 1000;
+    keep_later(
+        &hold_key(endpoint),
+        &now_ms().saturating_add(lifetime_ms),
+        lifetime_ms,
+        |new, stored| stored < new,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -242,6 +297,40 @@ mod tests {
         assert_eq!(stored(&guards[1]).await, Some(stamp(60, "a")));
         // The key holds no part of the address.
         assert!(!stamp_key(&guards[0]).contains("example"));
+    }
+
+    #[laravel::test(app = create)]
+    async fn an_import_is_superseded_by_a_later_stamp_or_by_one_of_its_time_with_another_id(app: Application) {
+        let _ = app;
+        let guards = ["profile|email:a@example.test".to_owned(), "profile|id:01ID".to_owned()];
+        // No entry: send.
+        assert!(!superseded(&guards, &stamp(60, "a")).await);
+        write_stamp(&guards[1..], &stamp(60, "a")).await;
+        // Its own entry: send again.
+        assert!(!superseded(&guards, &stamp(60, "a")).await);
+        // An older one is superseded; so is one of the same time with another ID.
+        assert!(superseded(&guards, &stamp(59, "b")).await);
+        assert!(superseded(&guards, &stamp(60, "b")).await);
+        assert!(!superseded(&guards, &stamp(61, "b")).await);
+        // One guard is enough.
+        assert!(superseded(&guards[1..], &stamp(59, "b")).await);
+        assert!(!superseded(&guards[..1], &stamp(59, "b")).await);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_hold_keeps_the_later_end_and_is_at_most_a_year(app: Application) {
+        app.freeze_time();
+        assert_eq!(wait_ms(&["events"]).await, None);
+        hold("events", 60).await;
+        hold("events", 2).await;
+        assert_eq!(wait_ms(&["events", "profile-import"]).await, Some(60_000));
+        hold("profile-import", 90).await;
+        assert_eq!(wait_ms(&["events", "profile-import"]).await, Some(90_000));
+        assert_eq!(wait_ms(&["list-profiles"]).await, None);
+        hold("list-profiles", i64::MAX).await;
+        assert_eq!(wait_ms(&["list-profiles"]).await, Some(LONGEST_HOLD * 1000));
+        app.travel(91.seconds());
+        assert_eq!(wait_ms(&["events", "profile-import"]).await, None);
     }
 
     #[laravel::test(app = create)]

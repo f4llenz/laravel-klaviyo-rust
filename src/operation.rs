@@ -8,6 +8,12 @@ use crate::consent::{EmailConsent, SmsConsent, Subscription, Unsubscription};
 use crate::event::Event;
 use crate::profile::{Location, Profile, Redacted, is_e164};
 
+/// The rate-limit name of the profile import endpoint, a part of its "not before" cache key.
+pub(crate) const IMPORT: &str = "profile-import";
+
+/// The rate-limit name of the list endpoint, a part of its "not before" cache key.
+pub(crate) const LIST: &str = "list-profiles";
+
 /// 1990-01-01T00:00:00Z in Unix seconds. Klaviyo takes no time before it.
 const YEAR_1990: i64 = 631_152_000;
 
@@ -553,6 +559,19 @@ impl Operation {
         }
     }
 
+    /// The endpoints the operation calls, by their rate-limit name. A list member named by an
+    /// identifier calls the import endpoint and then the list endpoint.
+    pub(crate) fn endpoints(&self) -> Vec<&'static str> {
+        match self {
+            Self::Profile(_) => vec![IMPORT],
+            Self::Event(_) => vec!["events"],
+            Self::AddToList(members) if members.import().is_some() => vec![IMPORT, LIST],
+            Self::AddToList(_) => vec![LIST],
+            Self::Subscribe(_) => vec!["subscribe"],
+            Self::Unsubscribe(_) => vec!["unsubscribe"],
+        }
+    }
+
     /// The path segment after `/api` and the body of the one request of every operation but a
     /// list member, which `ListMembers::import` and `ListMembers::request` build.
     pub(crate) fn request(&self) -> Option<(&'static str, Value)> {
@@ -989,6 +1008,26 @@ mod tests {
         for operation in others {
             assert!(operation.guards().is_empty(), "{operation:?}");
         }
+    }
+
+    #[test]
+    fn the_endpoints_of_each_operation() {
+        let member = |member| Operation::from(ListMembers::new("L", member)).endpoints();
+        assert_eq!(Operation::from(profile()).endpoints(), ["profile-import"]);
+        assert_eq!(Operation::from(event()).endpoints(), ["events"]);
+        assert_eq!(member(Member::ProfileId("01ID".into())), ["list-profiles"]);
+        for identifier in [
+            Member::Email("ann@example.test".into()),
+            Member::PhoneNumber("+16505550100".into()),
+            Member::ExternalId("user-42".into()),
+        ] {
+            assert_eq!(member(identifier), ["profile-import", "list-profiles"]);
+        }
+        assert_eq!(Operation::from(subscription()).endpoints(), ["subscribe"]);
+        assert_eq!(
+            Operation::from(Unsubscription::new().email("ann@example.test", EmailConsent::Marketing)).endpoints(),
+            ["unsubscribe"]
+        );
     }
 
     #[test]
