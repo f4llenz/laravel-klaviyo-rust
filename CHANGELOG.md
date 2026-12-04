@@ -2,6 +2,14 @@
 
 All notable changes will be documented here.
 
+## 0.2.0 - 2026-12-04
+
+- Same code as 0.1.2. The version number changes because 0.1.1 and 0.1.2 required
+  `laravel-rust` 0.2 inside the 0.1 series, so `cargo update` could move an application on
+  `laravel-rust` 0.1.6 to a version that does not compile with it. 0.1.1 and 0.1.2 are yanked.
+- Use 0.1.0 with `laravel-rust` 0.1.6, and 0.2 with `laravel-rust` 0.2. From now on, a new
+  `laravel-rust` minor version gives a new minor version of this crate.
+
 ## 0.1.2 - 2026-12-04
 
 - Documentation only. The README starts with two short examples and links the Go package.
