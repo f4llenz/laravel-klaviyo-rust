@@ -2,6 +2,10 @@
 
 All notable changes will be documented here.
 
+## Unreleased
+
+- Documentation only: the README says which version to use on `laravel-rust` 0.1.6.
+
 ## 0.2.0 - 2026-12-04
 
 - Same code as 0.1.2. The version number changes because 0.1.1 and 0.1.2 required
