@@ -250,6 +250,19 @@ impl Klaviyo {
         })
     }
 
+    /// The account ID of the key, from `GET /api/accounts`. Only a 200 counts: it is the one success
+    /// status the spec gives for this request. An ID that is missing or blank is `None`.
+    pub(crate) async fn account(&self) -> Result<Option<String>, Error> {
+        let answer = self.exchange(Method::GET, &["accounts"], None).await?;
+        Ok(answer
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/data/0/id"))
+            .and_then(Value::as_str)
+            .filter(|id| answer.status == 200 && !id.trim().is_empty())
+            .map(str::to_owned))
+    }
+
     /// Whether the live service sends requests. The fake counts as enabled.
     pub(crate) fn is_enabled(&self) -> bool {
         match &self.inner {

@@ -1,6 +1,7 @@
-//! Klaviyo for Laravel Rust: profiles, events, lists and consent.
+#![doc = include_str!("../README.md")]
 
 mod client;
+mod command;
 mod config;
 mod consent;
 mod error;
