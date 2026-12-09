@@ -4,6 +4,8 @@ All notable changes will be documented here.
 
 ## Unreleased
 
+- Requires `laravel-rust` 0.3.0 (was 0.2.0). No API change in this crate. The README says which
+  version to use on `laravel-rust` 0.2 and 0.1.6.
 - Documentation only: the README says which version to use on `laravel-rust` 0.1.6.
 
 ## 0.2.0 - 2026-12-04
