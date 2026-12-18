@@ -48,7 +48,7 @@ pub async fn newsletter_opt_in(klaviyo: &Klaviyo, email: &str) -> Result<(), Err
 
 ## Installation
 
-Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.3.0.
+Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.4.0.
 
 ```sh
 cargo add laravel-klaviyo-rust
