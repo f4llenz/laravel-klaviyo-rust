@@ -2,7 +2,7 @@
 
 All notable changes will be documented here.
 
-## Unreleased
+## 0.4.0 - 2026-12-27
 
 - Requires `laravel-rust` 0.7.0 (was 0.4.0). No API change in this crate. No release of this crate
   supports `laravel-rust` 0.5 or 0.6. The README lists the version to use on an older
