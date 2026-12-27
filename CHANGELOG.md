@@ -2,6 +2,17 @@
 
 All notable changes will be documented here.
 
+## Unreleased
+
+- Requires `laravel-rust` 0.7.0 (was 0.4.0). No API change in this crate. No release of this crate
+  supports `laravel-rust` 0.5 or 0.6. The README lists the version to use on an older
+  `laravel-rust`. Read the framework's
+  [upgrade guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md) first.
+- HTTPS requests use HTTP/2 when the server supports it, because the framework's HTTP client now does.
+- `laravel-rust` now runs a query outside a transaction again after a lost database connection. On
+  the `database` queue, a connection that drops while `send` queues a job can leave two jobs with
+  the same operation. Klaviyo drops the repeat of an event, because both have its `unique_id`.
+
 ## 0.3.0 - 2026-12-18
 
 - Requires `laravel-rust` 0.4.0 (was 0.2.0). No API change in this crate. No release of this crate

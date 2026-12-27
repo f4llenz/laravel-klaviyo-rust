@@ -48,15 +48,21 @@ pub async fn newsletter_opt_in(klaviyo: &Klaviyo, email: &str) -> Result<(), Err
 
 ## Installation
 
-Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.4.0.
+Requires Rust 1.99 or newer. Built and tested with `laravel-rust` 0.7.0.
 
 ```sh
 cargo add laravel-klaviyo-rust
 ```
 
-On `laravel-rust` 0.2, use 0.2.0: `cargo add laravel-klaviyo-rust@0.2`. On `laravel-rust` 0.1.6,
-use 0.1.0: `cargo add laravel-klaviyo-rust@0.1`. Each version needs the `laravel-rust` minor
-version it was built with.
+On an older `laravel-rust`, use the version built with it:
+
+| `laravel-rust` | This package |
+| --- | --- |
+| 0.4 | `cargo add laravel-klaviyo-rust@0.3` |
+| 0.2 | `cargo add laravel-klaviyo-rust@0.2` |
+| 0.1.6 | `cargo add laravel-klaviyo-rust@0.1` |
+
+No version supports `laravel-rust` 0.3, 0.5 or 0.6.
 
 The library name is `laravel_klaviyo`. Register the service provider in `src/app.rs`:
 
@@ -456,8 +462,10 @@ per process only. No operation is lost.
 - An attempt may take 45 seconds. Each request has a deadline of 10 seconds.
 
 Delivery is at least once. A retry, a worker that stops after a request, and `queue:retry` all
-send the stored operation again. A repeated import sets the same data again. Klaviyo drops a
-repeated event by its `unique_id`. Adding a member twice changes nothing.
+send the stored operation again. On the `database` queue, a database connection that drops while
+`send` queues the job can leave two jobs with the same operation. A repeated import sets the same
+data again. Klaviyo drops a repeated event by its `unique_id`. Adding a member twice changes
+nothing.
 
 ### Rate limits
 
