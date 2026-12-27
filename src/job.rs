@@ -352,6 +352,8 @@ mod tests {
         assert_eq!(options.tries, None);
         assert_eq!(options.max_errors, Some(3));
         assert!(options.debounce_for.is_none());
+        // A unique job's dispatch can queue nothing, and `send` would still return `Ok`.
+        assert!(options.unique_for.is_none());
         assert_eq!(window::<Deliver>(), 86_400);
     }
 
