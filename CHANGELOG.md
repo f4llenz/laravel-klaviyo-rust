@@ -2,6 +2,11 @@
 
 All notable changes will be documented here.
 
+## Unreleased
+
+- Documentation only: the README and the documentation of `Klaviyo::send` list the cases where `send`
+  returns `Ok(())` and no job waits on the queue, such as when no key is set.
+
 ## 0.4.0 - 2026-12-27
 
 - Requires `laravel-rust` 0.7.0 (was 0.4.0). No API change in this crate. No release of this crate

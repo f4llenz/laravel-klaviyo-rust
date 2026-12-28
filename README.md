@@ -81,9 +81,11 @@ Then set the private API key in `.env`:
 KLAVIYO_PRIVATE_API_KEY=pk_your-private-key
 ```
 
-Without a key the package is off. `send` still checks each operation, but it queues nothing.
-`send_now` returns `Error::Disabled`, and `klaviyo:check` exits with code 1. Local and test
-environments need no extra settings.
+Without a key, or with `KLAVIYO_ENABLED=false`, the package is off. `send` still checks each
+operation, but it queues nothing and returns `Ok(())`. The only sign is a log line at the `debug`
+level. See [What `Ok` from `send` means](#what-ok-from-send-means). `send_now` returns
+`Error::Disabled`, and `klaviyo:check` exits with code 1. Local and test environments need no extra
+settings.
 
 Give the key these scopes:
 
@@ -466,6 +468,23 @@ send the stored operation again. On the `database` queue, a database connection 
 `send` queues the job can leave two jobs with the same operation. A repeated import sets the same
 data again. Klaviyo drops a repeated event by its `unique_id`. Adding a member twice changes
 nothing.
+
+### What `Ok` from `send` means
+
+`Ok(())` means that the operation passed the checks and that `send` met no error. It does not say
+that Klaviyo has the operation: `Delivered` does. In these cases `send` returns `Ok(())` and no job
+waits on the queue:
+
+- **The package is off**: no key is set, or `KLAVIYO_ENABLED` is `false`. The operation is dropped.
+- **The queue connection is `discard`.** The framework drops the job.
+- **The queue connection is `sync`.** Outside a database transaction, the job already ran inside
+  `send`. `Ok` then means that Klaviyo accepted the operation, or that a newer import of the
+  profile was already sent.
+- **`send` runs inside a database transaction.** The framework holds the job until the commit. A
+  rollback drops the job. When the push after the commit fails, the transaction returns the error,
+  not `send`.
+- **In tests**, `Klaviyo::fake()` records the operation, and the framework's `queue::fake()`
+  records the job.
 
 ### Rate limits
 

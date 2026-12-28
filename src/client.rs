@@ -110,7 +110,21 @@ impl Klaviyo {
     /// # }
     /// ```
     ///
-    /// When the package is disabled, `send` validates and then does nothing.
+    /// # `Ok` without a queued job
+    ///
+    /// `Ok(())` means that the operation passed the checks and that `send` met no error. In these
+    /// cases it is returned and no job waits on the queue:
+    ///
+    /// - The package is off: no key is set, or `enabled` is `Some(false)`. The operation is dropped,
+    ///   with a log line at the `debug` level.
+    /// - The queue connection is `discard`: the framework drops the job.
+    /// - The queue connection is `sync`: outside a database transaction, the job already ran inside
+    ///   `send`.
+    /// - `send` runs inside a database transaction: the framework holds the job until the commit, and
+    ///   drops it on a rollback. When the push after the commit fails, the transaction returns the
+    ///   error, not `send`.
+    /// - In tests, [`Klaviyo::fake`] records the operation, and the framework's `queue::fake()`
+    ///   records the job.
     ///
     /// # Errors
     ///
